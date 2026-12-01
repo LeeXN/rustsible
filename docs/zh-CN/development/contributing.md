@@ -6,7 +6,7 @@
 
 ## 从行为出发
 
-编辑前阅读所有调用方、共享校验器和相关测试，在公共入口修复行为，不增加各前端补丁。Rust API 为0.1，可以明确调整；可执行扩展有显式 API/版本校验。秘密不得进入 argv/日志，不将私有部署当隐含测试目标。
+编辑前阅读所有调用方、共享校验器和相关测试，在公共入口修复行为，不增加各前端补丁。Rust API 尚未达到 1.0，可以明确调整；可执行扩展有显式 API/版本校验。秘密不得进入 argv/日志，不将私有部署当隐含测试目标。
 
 <a id="checks"></a>
 
@@ -16,9 +16,9 @@
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo build --workspace --all-features --locked
-cargo test --workspace --all-targets --all-features --locked
+(umask 022; cargo test --workspace --all-targets --all-features --locked)
 cargo run --locked --example docs -- --check
-cargo llvm-cov --workspace --all-targets --all-features --locked --fail-under-lines 80
+(umask 022; cargo llvm-cov --workspace --all-targets --all-features --locked --fail-under-lines 80)
 cargo build --workspace --release --all-features --locked
 cargo audit
 ```
