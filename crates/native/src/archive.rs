@@ -72,52 +72,59 @@ pub fn decode(mut input: File, scratch: &Path) -> Result<BTreeMap<PathBuf, Entry
             )?;
         }
     } else {
-        let decoded;
-        let source = if count >= 2 && magic[..2] == [0x1f, 0x8b] {
-            decoded = scratch.join("decoded.tar");
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&decoded)?;
-            let bytes = io::copy(
-                &mut flate2::read::MultiGzDecoder::new(input).take(MAX_TOTAL + 1),
-                &mut file,
-            )
-            .context("Invalid or truncated gzip archive")?;
-            if bytes > MAX_TOTAL {
+        if count >= 2 && magic[..2] == [0x1f, 0x8b] {
+            let mut source = flate2::read::MultiGzDecoder::new(input).take(MAX_TOTAL + 1);
+            decode_tar(&mut source, scratch, &mut entries, &mut total, MAX_ENTRIES)?;
+            // tar stops at its end marker; drain the decoder to enforce the
+            // expanded size limit and validate the gzip footer and later members.
+            io::copy(&mut source, &mut io::sink()).context("Invalid or truncated gzip archive")?;
+            if source.limit() == 0 {
                 bail!("Expanded archive exceeds 8 GiB");
             }
-            file.rewind()?;
-            file
         } else {
-            input
-        };
-        let mut archive = tar::Archive::new(source);
-        for entry in archive.entries().context("Invalid tar archive")? {
-            let mut entry = entry.context("Invalid or truncated tar entry")?;
-            let kind = entry.header().entry_type();
-            if !kind.is_file() && !kind.is_dir() {
-                bail!("Archive links and special files are unsupported");
-            }
-            if kind.is_dir() && entry.size() != 0 {
-                bail!("Archive directory contains file data");
-            }
-            let path = relative_path(&entry.path()?)?;
-            let mode = entry.header().mode()? & 0o777;
-            add(
-                &mut entries,
-                path,
-                kind.is_dir(),
-                mode,
-                &mut entry,
-                scratch,
-                &mut total,
-            )?;
+            decode_tar(input, scratch, &mut entries, &mut total, MAX_ENTRIES)?;
         }
     }
     Ok(entries)
+}
+
+fn decode_tar(
+    source: impl Read,
+    scratch: &Path,
+    entries: &mut BTreeMap<PathBuf, Entry>,
+    total: &mut u64,
+    max_entries: usize,
+) -> Result<()> {
+    let mut archive = tar::Archive::new(source);
+    for (index, entry) in archive
+        .entries()
+        .context("Invalid tar archive")?
+        .enumerate()
+    {
+        if index >= max_entries {
+            bail!("Too many archive entries");
+        }
+        let mut entry = entry.context("Invalid or truncated tar entry")?;
+        let kind = entry.header().entry_type();
+        if !kind.is_file() && !kind.is_dir() {
+            bail!("Archive links and special files are unsupported");
+        }
+        if kind.is_dir() && entry.size() != 0 {
+            bail!("Archive directory contains file data");
+        }
+        let path = relative_path(&entry.path()?)?;
+        let mode = entry.header().mode()? & 0o777;
+        add(
+            entries,
+            path,
+            kind.is_dir(),
+            mode,
+            &mut entry,
+            scratch,
+            total,
+        )?;
+    }
+    Ok(())
 }
 fn add(
     entries: &mut BTreeMap<PathBuf, Entry>,
@@ -161,7 +168,12 @@ fn add(
         }
         parent = ancestor.parent();
     }
-    if !is_dir && entries.keys().any(|existing| existing.starts_with(&path)) {
+    if !is_dir
+        && entries
+            .range(path.clone()..)
+            .next()
+            .is_some_and(|(existing, _)| existing.starts_with(&path))
+    {
         bail!("Archive file conflicts with a directory");
     }
     let staged = if is_dir {
@@ -186,4 +198,95 @@ fn add(
     };
     entries.insert(path, Entry { staged, mode });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn tar_counts_duplicate_and_root_directory_entries() {
+        let mut archive = tar::Builder::new(Vec::new());
+        for name in [".", "same", "same"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            archive.append_data(&mut header, name, &[][..]).unwrap();
+        }
+        let bytes = archive.into_inner().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let error =
+            decode_tar(&bytes[..], scratch.path(), &mut BTreeMap::new(), &mut 0, 2).unwrap_err();
+        assert!(error.to_string().contains("Too many archive entries"));
+    }
+
+    #[test]
+    fn ordered_prefix_lookup_matches_path_component_semantics() {
+        let names = [
+            "a",
+            "a-1",
+            "a/child",
+            "a/child/file",
+            "ab",
+            "b/a",
+            "b/a/c",
+            "中文/文",
+        ];
+        let entries = names
+            .iter()
+            .map(|name| {
+                (
+                    PathBuf::from(name),
+                    Entry {
+                        staged: None,
+                        mode: 0o755,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        for candidate in ["a", "a-", "a/child", "a/child/x", "b", "b/a", "c", "中文"] {
+            let path = PathBuf::from(candidate);
+            let linear = entries.keys().any(|existing| existing.starts_with(&path));
+            let ranged = entries
+                .range(path.clone()..)
+                .next()
+                .is_some_and(|(existing, _)| existing.starts_with(&path));
+            assert_eq!(linear, ranged, "{candidate}");
+        }
+    }
+
+    #[test]
+    fn gzip_stream_is_drained_and_no_decoded_tar_is_staged() {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "file", &b"hello"[..]).unwrap();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&tar.into_inner().unwrap()).unwrap();
+        let bytes = gzip.finish().unwrap();
+        let mut source = tempfile::tempfile().unwrap();
+        source.write_all(&bytes).unwrap();
+        source.rewind().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let entries = decode(source, scratch.path()).unwrap();
+        assert_eq!(
+            std::fs::read(entries[Path::new("file")].staged.as_ref().unwrap()).unwrap(),
+            b"hello"
+        );
+        assert!(!scratch.path().join("decoded.tar").exists());
+
+        let mut corrupt = bytes;
+        let end = corrupt.len() - 1;
+        corrupt[end] ^= 0xff;
+        let mut source = tempfile::tempfile().unwrap();
+        source.write_all(&corrupt).unwrap();
+        source.rewind().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        assert!(decode(source, scratch.path()).is_err());
+    }
 }

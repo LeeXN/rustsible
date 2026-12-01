@@ -12,7 +12,7 @@
 
 ## 运行本地检查
 
-集成/覆盖率测试前构建 workspace，确保独立 worker 与 SDK 程序存在。测试使用私有临时资源，普通 Cargo 测试不要求 Python。执行[贡献检查](contributing.md#checks)；文档测试对精选本地示例运行两次并比较 check 快照。
+集成/覆盖率测试前构建 workspace，确保独立 worker 与 SDK 程序存在。运行测试前设置 `umask 022` 或更严格的掩码：测试夹具继承进程掩码，而没有 sticky 位的组可写暂存目录会被安全规则拒绝。普通 Cargo 测试不要求 Python。执行[贡献检查](contributing.md#checks)；文档测试对精选本地示例运行两次并比较 check 快照。
 
 <a id="ssh"></a>
 
@@ -26,6 +26,14 @@ bash tests/ssh/run.sh CONTROLLER WORKERS async glibc
 bash tests/ssh/run.sh CONTROLLER WORKERS network glibc HTTP_FIXTURE
 bash tests/managers/run.sh CONTROLLER WORKERS dnf
 bash tests/managers/upstart.sh CONTROLLER WORKERS HTTP_FIXTURE
+```
+
+可选的 Firecracker/SSH 回归使用包含 `node1`、`node2` 的一次性 inventory，以及匹配架构的 worker 包；inventory 需配置 SSH 凭据和主机密钥。测试会在 `/tmp` 下创建并删除测试数据。使用无法运行 Python 的目标机，可验证不依赖 Python 的执行路径：
+
+```bash
+RUSTSIBLE_VM_INVENTORY=/path/to/inventory \
+RUSTSIBLE_VM_WORKER_DIR=/path/to/workers \
+  cargo test --locked --test firecracker_regression
 ```
 
 <a id="reference"></a>

@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "rustsible"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["LeeXN"]
 description = "An Ansible-inspired automation tool written in Rust"
@@ -20,6 +20,9 @@ serde = "1.0"
 serde_yaml = "0.9"
 serde_json = "1.0"
 ssh2 = { version = "0.9", features = ["vendored-openssl"] }
+# libssh2 already uses libz-sys; build its patched zlib into the controller
+# instead of relying on a possibly vulnerable host-provided shared library.
+libz-sys = { version = "1.1.33", default-features = false, features = ["libc", "static"] }
 anyhow = "1.0"
 log = "0.4"
 libc = "0.2"

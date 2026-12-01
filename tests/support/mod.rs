@@ -7,7 +7,13 @@ pub fn worker_bundle() -> PathBuf {
     BUNDLE
         .get_or_init(|| {
             let executable = std::env::current_exe().unwrap();
-            let debug = executable.parent().unwrap().parent().unwrap();
+            // Cargo may place test executables beneath build/<hash>/out or
+            // deps/. Locate the profile's built worker from either layout.
+            let debug = executable
+                .ancestors()
+                .filter(|directory| directory.join("rustsible-worker").is_file())
+                .last()
+                .expect("Build workers with cargo build --workspace --locked before testing");
             let directory = debug
                 .join("test-workers")
                 .join(std::process::id().to_string());

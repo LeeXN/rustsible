@@ -58,11 +58,11 @@ pub fn tokenize_args(input: &str) -> Result<Vec<String>> {
                     quote = Some(Quote::Double);
                 }
                 '\\' => {
-                    token_started = true;
                     let escaped = chars
                         .next()
                         .ok_or_else(|| anyhow::anyhow!("Trailing escape in argument list"))?;
                     if escaped != '\n' {
+                        token_started = true;
                         token.push(escaped);
                     }
                 }

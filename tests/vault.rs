@@ -335,6 +335,36 @@ fn vault_prompts_ids_and_failed_results_keep_keys_and_plaintext_private() -> Res
     assert!(text.contains("failed=1"));
     Ok(())
 }
+
+#[test]
+fn prompted_vault_censors_errors_after_successful_decryption() -> Result<()> {
+    let temp = TempDir::new()?;
+    let encrypted = temp.path().join("encrypted");
+    fs::write(&encrypted, b"protected-canary")?;
+    let mut encrypt = command();
+    encrypt.args(["vault", "encrypt"]).arg(&encrypted);
+    assert!(terminal::run(&mut encrypt, &[b"prompt-master-password"])?
+        .status
+        .success());
+
+    let mut decrypt = command();
+    decrypt
+        .args(["vault", "decrypt"])
+        .arg(&encrypted)
+        .arg("--output")
+        .arg(temp.path().join("missing/output"));
+    let result = terminal::run(&mut decrypt, &[b"prompt-master-password"])?;
+    assert!(!result.status.success());
+    assert!(
+        result
+            .transcript
+            .contains("Vault-protected operation failed"),
+        "{}",
+        result.transcript
+    );
+    assert!(!result.transcript.contains("protected-canary"));
+    Ok(())
+}
 #[test]
 fn vault_async_results_remain_private_when_queried_without_password_sources() -> Result<()> {
     let temp = TempDir::new()?;

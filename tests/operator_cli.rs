@@ -13,6 +13,33 @@ fn run(root: &std::path::Path, options: &[&str]) -> Result<std::process::Output>
         .args(options)
         .output()?)
 }
+
+#[test]
+fn inspection_accepts_fqcn_dynamic_includes_without_opening_them() -> Result<()> {
+    let temporary = TempDir::new()?;
+    let root = temporary.path();
+    fs::write(
+        root.join("inventory"),
+        "localhost ansible_connection=local\n",
+    )?;
+    fs::write(root.join("site.yml"), "- hosts: all\n  gather_facts: false\n  tasks:\n    - ansible.builtin.include_tasks: missing-dynamic.yml\n    - ansible.legacy.include_role: {name: missing-dynamic-role}\n")?;
+    for option in ["--syntax-check", "--list-tasks"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rustsible"))
+            .arg("playbook")
+            .arg(root.join("site.yml"))
+            .arg("-i")
+            .arg(root.join("inventory"))
+            .arg(option)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
 #[test]
 fn tags_select_static_dynamic_blocks_templated_values_and_notified_handlers() -> Result<()> {
     for (only, skip, expected) in [

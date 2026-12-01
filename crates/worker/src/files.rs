@@ -9,7 +9,10 @@ use serde_yaml::Value;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek},
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Component, Path},
 };
 
@@ -128,11 +131,6 @@ pub fn file(args: &Value, check: bool) -> Result<ModuleResult> {
                 }
                 let _ = error;
                 create_directories(Path::new(&path), attributes)?;
-                let location = Location::open(&path)?;
-                let metadata = location
-                    .metadata()?
-                    .context("Directory vanished after creation")?;
-                attributes.apply(&location.pin_object(&metadata)?)?;
                 return Ok(result(true, "Directory created"));
             }
             Err(error) => return Err(error),
@@ -281,6 +279,7 @@ fn create_directories(path: &Path, attributes: Attributes) -> Result<()> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_PATH)
         .open(if path.is_absolute() { "/" } else { "." })?;
+    let mut created = Vec::new();
     for component in path.components() {
         let Component::Normal(name) = component else {
             if component == Component::ParentDir {
@@ -298,13 +297,33 @@ fn create_directories(path: &Path, attributes: Attributes) -> Result<()> {
             fs::create_dir(location.path())?;
             change::record_change();
             let metadata = location.metadata()?.context("Created directory vanished")?;
-            attributes.apply(&location.pin_object(&metadata)?)?;
+            let pinned = location.pin_object(&metadata)?;
+            let original_mode = metadata.mode() & 0o7777;
+            // Restrictive final modes (or umask) must not prevent creation of
+            // children. Keep the original default mode for the final pass.
+            Attributes {
+                // A permissive umask can create group-writable directories.
+                // Keep them private until all descendants have been created;
+                // restore the requested/default mode in the final pass.
+                mode: Some((original_mode | 0o700) & !0o022),
+                uid: None,
+                gid: None,
+            }
+            .apply(&pinned)?;
+            created.push((pinned, original_mode));
         }
         directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH)
             .open(location.path())
             .context("Directory creation encountered a symbolic link or non-directory")?;
+    }
+    for (directory, original_mode) in created.into_iter().rev() {
+        Attributes {
+            mode: attributes.mode.or(Some(original_mode)),
+            ..attributes
+        }
+        .apply(&directory)?;
     }
     Ok(())
 }
@@ -327,7 +346,9 @@ pub fn lineinfile(args: &Value, check: bool) -> Result<ModuleResult> {
     )?;
     let attributes = Attributes::parse(args)?;
     let path = get_param::<String>(args, "path")?;
-    let state = get_optional_param::<String>(args, "state")?.unwrap_or_else(|| "present".into());
+    let state = get_optional_param::<String>(args, "state")?
+        .unwrap_or_else(|| "present".into())
+        .to_ascii_lowercase();
     let create = get_optional_param::<bool>(args, "create")?.unwrap_or(false);
     let backup = get_optional_param::<bool>(args, "backup")?.unwrap_or(false);
     let line = get_optional_param::<String>(args, "line")?;

@@ -144,14 +144,15 @@ fn execute_in_scope(
 
     let mut failures = Vec::new();
     let mut state = play::RunState::default();
+    state.extra = std::sync::Arc::new(extra);
     state.workers = std::sync::Arc::new(
         crate::worker::Runtime::new(options.worker_dir.clone())
             .with_credentials(options.credentials.clone())
             .with_vault(options.vault.clone())
             .with_extensions(options.extensions.clone())
+            .with_extra_vars(state.extra.clone())
             .with_diff(options.diff),
     );
-    state.extra = std::sync::Arc::new(extra);
     state.tags = std::sync::Arc::new(options.tags.clone());
     state.set_execution_modes(options.check_mode, options.diff);
     state.prepare(
@@ -342,7 +343,7 @@ fn inspect_task(
         }
         return Ok(());
     }
-    let dynamic = matches!(task.module.as_str(), "include_tasks" | "include_role");
+    let dynamic = task::include_kind(&task.module).is_some();
     if !dynamic {
         let builtin = crate::extensions::Registry::current().module(&task.module, &[])?;
         // Syntax validates names and argument keys even when values need facts;

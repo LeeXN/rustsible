@@ -52,6 +52,7 @@ Start with installation and the local tutorial. Guides explain tasks; references
 - [Contributing changes](development/contributing.md)
 - [Compile-time Rust interfaces](development/embedding.md)
 - [Author native extensions](development/native-extensions.md)
+- [Flintyard performance benchmark](development/performance.md)
 - [Build and verify offline packages](development/releasing.md)
 - [Testing and acceptance](development/testing.md)
 - [Delivery and validation records](development/validation-status.md)

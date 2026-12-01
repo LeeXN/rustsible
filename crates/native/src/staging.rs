@@ -12,6 +12,7 @@ use std::{
     },
     path::PathBuf,
 };
+const MAX_STAGES: usize = 256;
 thread_local! { static CHANNEL: Cell<RawFd> = const { Cell::new(-1) }; }
 pub fn configure(fd: RawFd) {
     CHANNEL.set(fd);
@@ -19,10 +20,30 @@ pub fn configure(fd: RawFd) {
 
 pub struct Stage {
     path: PathBuf,
+    name: String,
+    socket: RawFd,
+    _parent: File,
 }
 impl Stage {
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let mut message = Vec::with_capacity(self.name.len() + 1);
+        message.push(2);
+        message.extend_from_slice(self.name.as_bytes());
+        // Cleanup remains owned by the supervisor if the channel is closed or
+        // full; dropping a Stage must never block a cancellation deadline.
+        unsafe {
+            libc::send(
+                self.socket,
+                message.as_ptr().cast(),
+                message.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            );
+        }
     }
 }
 pub fn create(directory: &File) -> Result<Stage> {
@@ -31,13 +52,22 @@ pub fn create(directory: &File) -> Result<Stage> {
     if socket < 0 {
         bail!("Destination staging requires a supervisor");
     }
-    send_descriptor(socket, directory.as_raw_fd())?;
+    let parent = directory.try_clone()?;
+    send_descriptor(socket, parent.as_raw_fd())?;
     let mut reply = [0u8; 512];
-    let length = unsafe { libc::recv(socket, reply.as_mut_ptr().cast(), reply.len(), 0) };
-    if length <= 0 {
-        return Err(io::Error::last_os_error())
-            .context("Supervisor did not create destination staging");
-    }
+    let length = loop {
+        let length = unsafe { libc::recv(socket, reply.as_mut_ptr().cast(), reply.len(), 0) };
+        if length > 0 {
+            break length;
+        }
+        if length == 0 {
+            bail!("Supervisor returned an empty staging reply");
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error).context("Supervisor did not create destination staging");
+        }
+    };
     let name = std::str::from_utf8(&reply[..length as usize]).context("Invalid staging reply")?;
     if !name
         .strip_prefix(".rustsible-write-")
@@ -48,7 +78,10 @@ pub fn create(directory: &File) -> Result<Stage> {
         bail!("Supervisor could not create private destination staging");
     }
     Ok(Stage {
-        path: PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(name),
+        path: PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name),
+        name: name.to_owned(),
+        socket,
+        _parent: parent,
     })
 }
 struct OwnedStage {
@@ -58,15 +91,26 @@ struct OwnedStage {
 }
 #[derive(Default)]
 pub struct Registry {
-    stages: Vec<OwnedStage>,
+    stages: std::collections::HashMap<String, OwnedStage>,
 }
 impl Registry {
     pub fn new() -> Self {
-        Self { stages: Vec::new() }
+        Self {
+            stages: std::collections::HashMap::new(),
+        }
     }
     pub fn serve(&mut self, socket: &UnixDatagram) -> Result<()> {
-        let parent = receive_descriptor(socket.as_raw_fd())?;
+        let parent = match receive_request(socket.as_raw_fd())? {
+            StagingRequest::Create(parent) => parent,
+            StagingRequest::Release(name) => {
+                self.stages.remove(&name);
+                return Ok(());
+            }
+        };
         let created = (|| -> Result<String> {
+            if self.stages.len() >= MAX_STAGES {
+                bail!("Too many active destination stages");
+            }
             crate::protection::ensure_safe_directory(&parent)?;
             let directory = tempfile::Builder::new()
                 .prefix(".rustsible-write-")
@@ -78,10 +122,13 @@ impl Registry {
                 .and_then(|name| name.to_str())
                 .context("Invalid generated staging name")?
                 .to_owned();
-            self.stages.push(OwnedStage {
-                directory,
-                _parent: parent,
-            });
+            self.stages.insert(
+                name.clone(),
+                OwnedStage {
+                    directory,
+                    _parent: parent,
+                },
+            );
             Ok(name)
         })();
         let reply = created.unwrap_or_else(|_| "!staging allocation failed".into());
@@ -98,7 +145,7 @@ impl Registry {
     }
     pub fn cleanup(mut self) -> Result<()> {
         let mut error = None;
-        for stage in self.stages.drain(..) {
+        for (_, stage) in self.stages.drain() {
             if let Err(cause) = stage.directory.close() {
                 error = Some(cause);
             }
@@ -124,19 +171,35 @@ fn send_descriptor(socket: RawFd, fd: RawFd) -> Result<()> {
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as _;
         let header = libc::CMSG_FIRSTHDR(&message);
+        if header.is_null() {
+            bail!("Cannot construct staging descriptor message");
+        }
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
         (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-        std::ptr::write(libc::CMSG_DATA(header).cast::<RawFd>(), fd);
-        if libc::sendmsg(socket, &message, libc::MSG_NOSIGNAL) != 1 {
-            return Err(io::Error::last_os_error())
-                .context("Cannot send staging directory descriptor");
+        std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<RawFd>(), fd);
+        loop {
+            let sent = libc::sendmsg(socket, &message, libc::MSG_NOSIGNAL);
+            if sent == 1 {
+                break;
+            }
+            if sent >= 0 {
+                bail!("Incomplete staging descriptor message");
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error).context("Cannot send staging directory descriptor");
+            }
         }
     }
     Ok(())
 }
-fn receive_descriptor(socket: RawFd) -> Result<File> {
-    let mut bytes = [0u8; 16];
+enum StagingRequest {
+    Create(File),
+    Release(String),
+}
+fn receive_request(socket: RawFd) -> Result<StagingRequest> {
+    let mut bytes = [0u8; 512];
     let mut iov = libc::iovec {
         iov_base: bytes.as_mut_ptr().cast(),
         iov_len: bytes.len(),
@@ -148,11 +211,17 @@ fn receive_descriptor(socket: RawFd) -> Result<File> {
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = std::mem::size_of_val(&control) as _;
-        let received = libc::recvmsg(socket, &mut message, libc::MSG_CMSG_CLOEXEC);
-        if received < 0 {
-            return Err(io::Error::last_os_error())
-                .context("Cannot receive staging directory descriptor");
-        }
+        let received = loop {
+            message.msg_controllen = std::mem::size_of_val(&control) as _;
+            let received = libc::recvmsg(socket, &mut message, libc::MSG_CMSG_CLOEXEC);
+            if received >= 0 {
+                break received;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error).context("Cannot receive staging request");
+            }
+        };
         let mut descriptors = Vec::new();
         let mut header = libc::CMSG_FIRSTHDR(&message);
         while !header.is_null() {
@@ -167,13 +236,61 @@ fn receive_descriptor(socket: RawFd) -> Result<File> {
             }
             header = libc::CMSG_NXTHDR(&message, header);
         }
-        if received != 1
-            || bytes[0] != 1
-            || message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
-            || descriptors.len() != 1
-        {
+        if received == 0 || message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
             bail!("Invalid destination staging request");
         }
-        descriptors.pop().context("Missing directory descriptor")
+        match (bytes[0], received, descriptors.len()) {
+            (1, 1, 1) => Ok(StagingRequest::Create(
+                descriptors.pop().context("Missing directory descriptor")?,
+            )),
+            (2, length, 0) if length > 1 => {
+                let name = std::str::from_utf8(&bytes[1..length as usize])
+                    .context("Invalid staging release")?;
+                if !name
+                    .strip_prefix(".rustsible-write-")
+                    .is_some_and(|suffix| {
+                        !suffix.is_empty()
+                            && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    })
+                {
+                    bail!("Invalid staging release name");
+                }
+                Ok(StagingRequest::Release(name.to_owned()))
+            }
+            _ => bail!("Invalid destination staging request"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stages_pin_the_parent_and_release_descriptors_between_operations() {
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let directory = File::open(root.path()).unwrap();
+        let (supervisor, child) = UnixDatagram::pair().unwrap();
+        let actor = std::thread::spawn(move || {
+            configure(child.as_raw_fd());
+            for _ in 0..(MAX_STAGES + 1) {
+                let original = directory.try_clone().unwrap();
+                let stage = create(&original).unwrap();
+                drop(original);
+                std::fs::write(stage.path().join("content"), b"data").unwrap();
+                drop(stage);
+            }
+        });
+        let mut registry = Registry::new();
+        for _ in 0..2 * (MAX_STAGES + 1) {
+            registry.serve(&supervisor).unwrap();
+        }
+        actor.join().unwrap();
+        assert!(registry.stages.is_empty());
+        registry.cleanup().unwrap();
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 }

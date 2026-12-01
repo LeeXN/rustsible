@@ -28,7 +28,7 @@
 
 ## 校验与幂等
 
-src/content 二选一，dest 必填。支持角色 templates 和来源相对路径，force 默认 true；vars 添加模板局部定义。不支持的过滤器报错，输出不会再次渲染。
+src/content 二选一，dest 必填。支持角色 templates 和来源相对路径，force 默认 true；vars 添加模板局部定义并覆盖普通外部变量，额外变量保持更高优先级。不支持的过滤器报错，输出不会再次渲染。
 
 <a id="returns"></a>
 

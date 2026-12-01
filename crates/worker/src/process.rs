@@ -8,10 +8,19 @@ use std::{
         unix::{fs::OpenOptionsExt, process::CommandExt},
     },
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+
+fn terminate(child: &mut Child) {
+    // Commands may already have spawned children which still hold our pipes.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 pub fn execute(
     args: &rustsible_protocol::CommandArgs,
@@ -201,8 +210,7 @@ pub fn run(
             || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
         {
             let error = io::Error::last_os_error();
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate(&mut child);
             return Err(error).context("Cannot configure process pipes");
         }
     }
@@ -213,6 +221,7 @@ pub fn run(
     let mut status = None;
     let mut finished_at = None;
     loop {
+        let mut progressed = false;
         if let (Some(pipe), Some(bytes)) = (writer.as_mut(), input) {
             if position < bytes.len() {
                 let end = (position + 65536).min(bytes.len());
@@ -220,7 +229,10 @@ pub fn run(
                     Ok(0) => {
                         writer.take();
                     }
-                    Ok(length) => position += length,
+                    Ok(length) => {
+                        position += length;
+                        progressed = true;
+                    }
                     Err(error)
                         if matches!(
                             error.kind(),
@@ -230,8 +242,7 @@ pub fn run(
                         writer.take();
                     }
                     Err(error) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        terminate(&mut child);
                         return Err(error).context("Cannot write program input");
                     }
                 }
@@ -249,29 +260,42 @@ pub fn run(
             }
             let mut bytes = [0; 16 * 1024];
             match reader.read(&mut bytes) {
-                Ok(0) => *done = true,
-                Ok(length) => buffer.extend_from_slice(&bytes[..length]),
+                Ok(0) => {
+                    *done = true;
+                    progressed = true;
+                }
+                Ok(length) => {
+                    buffer.extend_from_slice(&bytes[..length]);
+                    progressed = true;
+                    if finished_at.is_some() {
+                        finished_at = Some(Instant::now());
+                    }
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                     ) => {}
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate(&mut child);
                     return Err(error).context("Cannot read program output");
                 }
             }
         }
         if stdout.len() + stderr.len() > MAX_OUTPUT {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate(&mut child);
             return Ok(ModuleResult { failed: true, uncertain: mutation,
                 stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr: String::from_utf8_lossy(&stderr).into_owned(),
                 msg: "Program output exceeded the 16 MiB bound; modification outcome cannot be confirmed".into(), ..ModuleResult::default() });
         }
         if status.is_none() {
-            status = child.try_wait()?;
+            status = match child.try_wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    terminate(&mut child);
+                    return Err(error).context("Cannot wait for requested program");
+                }
+            };
             if status.is_some() {
                 if !system_tool {
                     unsafe {
@@ -281,13 +305,24 @@ pub fn run(
                 finished_at = Some(Instant::now());
             }
         }
-        if status.is_some()
-            && ((out_done && err_done)
-                || finished_at.is_some_and(|time| time.elapsed() > Duration::from_millis(100)))
-        {
+        if status.is_some() && out_done && err_done {
             break;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        if status.is_some()
+            && finished_at.is_some_and(|time| time.elapsed() > Duration::from_millis(100))
+        {
+            return Ok(ModuleResult {
+                failed: true,
+                uncertain: mutation,
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                msg: "Program exited but descendants kept output pipes open; output may be incomplete".into(),
+                ..ModuleResult::default()
+            });
+        }
+        if !progressed {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     let status = status.context("Missing process status")?;
     let rc = status.code().unwrap_or_else(|| {

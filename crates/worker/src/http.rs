@@ -9,6 +9,10 @@ use rustsible_protocol::{
 use serde_yaml::Value;
 use std::{
     io::{self, Read, Seek},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -18,15 +22,44 @@ fn client(
     timeout_ms: u64,
     args: Option<&Value>,
     method: &str,
-) -> Result<reqwest::blocking::Client> {
+) -> Result<(reqwest::blocking::Client, Arc<AtomicBool>)> {
     let option = |name: &str| args.and_then(|args| args.get(name));
     let redirects = option("follow_redirects")
         .and_then(Value::as_str)
         .unwrap_or("safe");
     let follow = redirects == "all" || redirects == "safe" && matches!(method, "GET" | "HEAD");
+    // A challenge after leaving the original origin must not replay the
+    // original request with credentials, even if a later hop returns home.
+    let crossed_origin = Arc::new(AtomicBool::new(false));
+    let redirected = crossed_origin.clone();
     let mut builder = reqwest::blocking::Client::builder()
         .redirect(if follow {
-            reqwest::redirect::Policy::limited(10)
+            reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many HTTP redirects");
+                }
+                if let Some(previous) = attempt.previous().last() {
+                    // reqwest 0.12 strips sensitive headers on host/port
+                    // changes, but not when only the scheme changes.
+                    if previous.scheme() == "https" && attempt.url().scheme() != "https" {
+                        return attempt.error("HTTPS redirect to an insecure scheme is forbidden");
+                    }
+                    // reqwest strips credentials only when host or effective
+                    // port changes. A same-address scheme change is therefore
+                    // unsafe even for an upgrade (and applies to get_url too).
+                    if previous.scheme() != attempt.url().scheme()
+                        && previous.host() == attempt.url().host()
+                        && previous.port_or_known_default() == attempt.url().port_or_known_default()
+                    {
+                        return attempt
+                            .error("HTTP redirect changes scheme without changing address");
+                    }
+                    if !same_origin(previous, attempt.url()) {
+                        redirected.store(true, Ordering::Relaxed);
+                    }
+                }
+                attempt.follow()
+            })
         } else {
             reqwest::redirect::Policy::none()
         })
@@ -60,13 +93,46 @@ fn client(
         if certificates.is_empty() {
             bail!("Target CA PEM bundle is empty");
         }
+        // Ansible's ca_path is the complete trust store, not an addition to
+        // the system roots.
+        builder = builder.tls_built_in_root_certs(false);
         for certificate in certificates {
             builder = builder.add_root_certificate(certificate);
         }
     }
-    builder
+    let client = builder
         .build()
-        .map_err(|error| anyhow::anyhow!(error.without_url()))
+        .map_err(|error| anyhow::anyhow!(error.without_url()))?;
+    Ok((client, crossed_origin))
+}
+
+fn same_origin(first: &reqwest::Url, second: &reqwest::Url) -> bool {
+    first.scheme() == second.scheme()
+        && first.host() == second.host()
+        && first.port_or_known_default() == second.port_or_known_default()
+}
+
+/// Preserve privacy even if validation, transport or response decoding fails
+/// before `uri` has constructed its normal structured result.
+pub(crate) fn private(args: &Value) -> bool {
+    ["url_username", "url_password", "user", "password"]
+        .iter()
+        .any(|name| args.get(name).is_some())
+        || args
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|url| reqwest::Url::parse(url).ok())
+            .is_some_and(|url| !url.username().is_empty() || url.password().is_some())
+        || args
+            .get("headers")
+            .and_then(Value::as_mapping)
+            .is_some_and(|headers| {
+                headers.keys().filter_map(Value::as_str).any(|name| {
+                    ["authorization", "proxy-authorization", "cookie"]
+                        .iter()
+                        .any(|private| name.eq_ignore_ascii_case(private))
+                })
+            })
 }
 
 pub fn uri(request: &Request) -> Result<ModuleResult> {
@@ -189,7 +255,7 @@ pub fn uri(request: &Request) -> Result<ModuleResult> {
     } else {
         None
     };
-    let client = client(timeout_ms, Some(args), &method_name)?;
+    let (client, crossed_origin) = client(timeout_ms, Some(args), &method_name)?;
     let mut outgoing = client
         .request(
             method,
@@ -218,7 +284,9 @@ pub fn uri(request: &Request) -> Result<ModuleResult> {
     let mut response = outgoing
         .send()
         .map_err(|error| anyhow::anyhow!(error.without_url()))?;
-    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+    if !crossed_origin.load(Ordering::Relaxed)
+        && same_origin(&url, response.url())
+        && response.status() == reqwest::StatusCode::UNAUTHORIZED
         && response
             .headers()
             .get(reqwest::header::WWW_AUTHENTICATE)
@@ -246,21 +314,6 @@ pub fn uri(request: &Request) -> Result<ModuleResult> {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if response
-        .content_length()
-        .is_some_and(|size| size > MAX_URI_BODY as u64)
-    {
-        bail!("URI response body exceeds 8 MiB");
-    }
-    let mut bytes = Vec::new();
-    response
-        .by_ref()
-        .take(MAX_URI_BODY as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(body_error)?;
-    if bytes.len() > MAX_URI_BODY {
-        bail!("URI response body exceeds 8 MiB");
-    }
     let expected = match args.get("status_code") {
         None => status == 200,
         Some(Value::Sequence(values)) => values
@@ -284,15 +337,42 @@ pub fn uri(request: &Request) -> Result<ModuleResult> {
     result
         .values
         .insert("url".into(), Value::String(final_url.to_string()));
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_URI_BODY as u64)
+    {
+        result.failed = true;
+        result.msg = "URI response body exceeds 8 MiB".into();
+        return Ok(result);
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = response
+        .by_ref()
+        .take(MAX_URI_BODY as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        result.failed = true;
+        result.msg = format!("Cannot read URI response body: {}", body_error(error));
+        return Ok(result);
+    }
+    if bytes.len() > MAX_URI_BODY {
+        result.failed = true;
+        result.msg = "URI response body exceeds 8 MiB".into();
+        return Ok(result);
+    }
     if args.get("return_content").and_then(Value::as_bool) == Some(true) || !expected {
-        result.values.insert(
-            "content".into(),
-            Value::String(
-                std::str::from_utf8(&bytes)
-                    .context("URI return_content requires UTF-8 text")?
-                    .to_owned(),
-            ),
-        );
+        match std::str::from_utf8(&bytes) {
+            Ok(content) => {
+                result
+                    .values
+                    .insert("content".into(), Value::String(content.to_owned()));
+            }
+            Err(_) => {
+                result.failed = true;
+                result.msg = "URI return_content requires UTF-8 text".into();
+                return Ok(result);
+            }
+        }
     }
     if media_type == "application/json" || media_type.ends_with("+json") {
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -373,7 +453,7 @@ pub fn get_url(request: &Request) -> Result<ModuleResult> {
     } else {
         Some(destination.prepare()?)
     };
-    let client = client(request.timeout_ms, None, "GET")?;
+    let (client, _) = client(request.timeout_ms, None, "GET")?;
     let mut response = if request.check {
         client.head(url)
     } else {

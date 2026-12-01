@@ -50,6 +50,20 @@ fn request(module: &str, args: serde_json::Value) -> Request {
 }
 
 #[test]
+fn large_fast_command_output_is_complete() {
+    let (child, input) = start(request(
+        "shell",
+        serde_json::json!({
+            "cmd": "head -c 2097152 /dev/zero | tr '\\000' x"
+        }),
+    ));
+    let result = finish(child, input);
+    assert!(!result.failed, "{}", result.msg);
+    assert_eq!(result.stdout.len(), 2097152);
+    assert!(result.stdout.bytes().all(|byte| byte == b'x'));
+}
+
+#[test]
 fn command_argv_stdin_working_directory_and_glob_guards_are_native() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(temp.path().join("already.flag"), "original").unwrap();

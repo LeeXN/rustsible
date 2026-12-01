@@ -35,6 +35,64 @@ fn local_inventory() -> NamedTempFile {
 }
 
 #[test]
+fn template_local_variables_override_outer_variables_but_not_extra_vars() -> Result<()> {
+    let directory = TempDir::new()?;
+    let inventory = local_inventory();
+    let target = directory.path().join("template-output");
+    let playbook = directory.path().join("template.yml");
+    std::fs::write(
+        &playbook,
+        format!(
+            r#"- hosts: all
+  gather_facts: false
+  vars: {{label: outer}}
+  tasks:
+    - template:
+        content: '{{{{ label }}}}'
+        dest: {}
+        vars: {{label: inner}}
+"#,
+            target.display()
+        ),
+    )?;
+    for (extra, expected) in [(false, "inner"), (true, "extra")] {
+        let mut command = controller();
+        command
+            .arg("playbook")
+            .arg(&playbook)
+            .arg("-i")
+            .arg(inventory.path());
+        if extra {
+            command.args(["-e", "label=extra"]);
+        }
+        let output = command.output()?;
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&target)?, expected);
+    }
+    let args =
+        serde_json::json!({"content":"{{ label }}", "dest":target, "vars":{"label":"inner"}})
+            .to_string();
+    let output = controller()
+        .args(["ad-hoc", "all", "-i"])
+        .arg(inventory.path())
+        .args(["-m", "template", "-a", &args, "-e", "label=adhoc-extra"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&target)?, "adhoc-extra");
+    Ok(())
+}
+
+#[test]
 fn inventory_playbook_variable_files_and_extra_vars_keep_layers_and_source_paths() -> Result<()> {
     let directory = TempDir::new()?;
     let inventory_dir = directory.path().join("inventory");

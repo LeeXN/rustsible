@@ -143,6 +143,7 @@ fn run_adhoc_in_scope(
             .with_credentials(options.credentials.clone())
             .with_vault(options.vault.clone())
             .with_extensions(options.extensions.clone())
+            .with_extra_vars(state.extra.clone())
             .with_diff(options.diff),
     );
     state.set_execution_modes(options.check_mode, options.diff);
@@ -345,6 +346,7 @@ fn parse_mapping_adhoc_args(args: &str, allow_empty: bool) -> Result<Value> {
 fn adhoc_config(
     host: &Host,
     options: &AdHocOptions,
+    variables: &HashMap<String, Value>,
 ) -> Result<crate::ssh::config::ConnectionConfig> {
     let mut overrides = HashMap::new();
     if let Some(value) = options.become_override {
@@ -353,7 +355,10 @@ fn adhoc_config(
     if let Some(value) = &options.become_user {
         overrides.insert("ansible_become_user".into(), Value::String(value.clone()));
     }
-    crate::ssh::config::ConnectionConfig::from_host_with_overrides(host, &overrides)
+    let mut context = variables.clone();
+    crate::inventory::host::merge_variable_layer(&mut context, &overrides);
+    crate::ssh::config::ConnectionConfig::require_resolved(&host.inventory_variables(), &context)?;
+    crate::ssh::config::ConnectionConfig::from_context(&host.name, context)
 }
 
 fn module_result_rc(result: &ModuleResult) -> i32 {
@@ -405,6 +410,9 @@ fn execute_adhoc_module(
             .with_credentials(options.credentials.clone())
             .with_vault(options.vault.clone())
             .with_extensions(options.extensions.clone())
+            .with_extra_vars(std::sync::Arc::new(crate::vars::extra(
+                &options.extra_vars,
+            )?))
             .with_diff(options.diff),
         &variables,
     )
@@ -442,7 +450,7 @@ fn execute_adhoc_with_runtime(
             .with_async(options.background, options.poll, false)?;
     let config = invocation
         .needs_connection()
-        .then(|| adhoc_config(host, options))
+        .then(|| adhoc_config(host, options, variables))
         .transpose()?;
     Ok(invocation.execute(config.as_ref(), variables, runtime))
 }
@@ -797,7 +805,8 @@ mod tests {
         host.set_variable("ansible_become", "true");
         host.set_variable("ansible_become_user", "inventory-user");
 
-        let inherited = adhoc_config(&host, &AdHocOptions::default()).unwrap();
+        let inherited =
+            adhoc_config(&host, &AdHocOptions::default(), &host.all_variables()).unwrap();
         assert!(inherited.use_become);
         assert_eq!(inherited.become_user, "inventory-user");
 
@@ -808,7 +817,7 @@ mod tests {
             forks: 3,
             ..AdHocOptions::default()
         };
-        let config = adhoc_config(&host, &explicit).unwrap();
+        let config = adhoc_config(&host, &explicit, &host.all_variables()).unwrap();
         assert!(!config.use_become);
         assert_eq!(config.become_user, "cli-user");
     }
@@ -917,5 +926,25 @@ fn adhoc_uses_resolved_inventory_connection_variables() {
     host.set_variable("ansible_connection", "{{ transport }}");
     let args = serde_json::json!({"content": "resolved", "dest": destination}).to_string();
     run_adhoc_with_options(&[host], "copy", &args, &AdHocOptions::default()).unwrap();
+    assert_eq!(std::fs::read(destination).unwrap(), b"resolved");
+}
+
+#[test]
+fn adhoc_connection_can_use_other_hosts_variables() {
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("cross-host");
+    let mut provider = Host::new("provider");
+    provider.set_variable("transport", "local");
+    let mut target = Host::new("must-not-connect.invalid");
+    target.set_variable("ansible_connection", "{{ hostvars['provider'].transport }}");
+    let mut inventory = crate::inventory::Inventory::new();
+    inventory.add_host(provider);
+    inventory.add_host(target.clone());
+    let options = AdHocOptions {
+        inventory: Some(std::sync::Arc::new(inventory)),
+        ..Default::default()
+    };
+    let args = serde_json::json!({"content":"resolved", "dest":destination}).to_string();
+    run_adhoc_with_options(&[target], "copy", &args, &options).unwrap();
     assert_eq!(std::fs::read(destination).unwrap(), b"resolved");
 }

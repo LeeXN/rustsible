@@ -409,7 +409,27 @@ impl RunState {
                 ));
             }
         }
-        for (facts, delegate) in updates {
+        let updates = updates
+            .into_iter()
+            .map(|(facts, delegate)| -> Result<_> {
+                let facts = facts
+                    .as_mapping()
+                    .context("Module ansible_facts must be a mapping")?;
+                let variables = facts
+                    .iter()
+                    .map(|(name, value)| {
+                        Ok((
+                            name.as_str()
+                                .context("Fact names must be strings")?
+                                .to_owned(),
+                            value.clone(),
+                        ))
+                    })
+                    .collect::<Result<HashMap<_, _>>>()?;
+                Ok((facts, delegate, variables))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (facts, delegate, variables) in updates {
             let target = if task.delegate_facts.unwrap_or(false) {
                 delegate.unwrap_or(host)
             } else {
@@ -439,28 +459,14 @@ impl RunState {
                     HashMap::new()
                 }
             });
-            let facts = facts
-                .as_mapping()
-                .context("Module ansible_facts must be a mapping")?;
-            let variables = facts
-                .iter()
-                .map(|(name, value)| {
-                    Ok((
-                        name.as_str()
-                            .context("Fact names must be strings")?
-                            .to_owned(),
-                        value.clone(),
-                    ))
-                })
-                .collect::<Result<HashMap<_, _>>>()?;
-            match crate::modules::registry::Builtin::lookup(&task.module)? {
-                crate::modules::registry::Builtin::SetFact => {
+            match crate::modules::registry::Builtin::lookup(&task.module) {
+                Ok(crate::modules::registry::Builtin::SetFact) => {
                     crate::inventory::host::merge_variable_layer(
                         &mut persistent.registered,
                         &variables,
                     )
                 }
-                crate::modules::registry::Builtin::IncludeVars => {
+                Ok(crate::modules::registry::Builtin::IncludeVars) => {
                     crate::inventory::host::merge_variable_layer(
                         &mut persistent.included,
                         &variables,
@@ -1311,7 +1317,32 @@ impl Play {
                         "0.00s",
                     );
                 }
-                state.merge_result(&host.name, &effective_task, &result)?;
+                if let Err(error) = state.merge_result(&host.name, &effective_task, &result) {
+                    result.failed = true;
+                    result.no_log |= state.workers.vault.used();
+                    result.notifications.clear();
+                    result.meta = None;
+                    result.msg = if result.no_log {
+                        "output censored because no_log is enabled".into()
+                    } else {
+                        format!("Cannot merge module result: {error:#}")
+                    };
+                    if let Some(register) = &effective_task.register {
+                        state
+                            .host_state()?
+                            .contexts
+                            .entry(host.name.clone())
+                            .or_default()
+                            .registered
+                            .insert(register.clone(), result.registered_value());
+                    }
+                    crate::playbook::task::print_task_result(
+                        &host.name,
+                        &effective_task.name,
+                        &result,
+                        "0.00s",
+                    );
+                }
                 if let Some(action) = &result.meta {
                     match action.as_str() {
                         "reset_connection" => state.workers.reset(&host.name)?,
@@ -1792,7 +1823,7 @@ impl Play {
                         let mut result = TaskResult::new(&host.name);
                         result.inherited_result = true;
                         result.failed = true;
-                        result.no_log = task.no_log.unwrap_or(false);
+                        result.no_log = task.no_log.unwrap_or(false) || state.workers.vault.used();
                         result.msg = if result.no_log {
                             "output censored because no_log is enabled".into()
                         } else {

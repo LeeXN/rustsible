@@ -76,9 +76,11 @@ impl Session {
         let pending = self.pending();
         if !pending.is_empty() {
             let length = data.len().min(pending.len());
-            for byte in &mut data[..length] {
-                *byte = pending.pop_front().expect("Buffered worker byte");
-            }
+            let (first, second) = pending.as_slices();
+            let first_len = first.len().min(length);
+            data[..first_len].copy_from_slice(&first[..first_len]);
+            data[first_len..length].copy_from_slice(&second[..length - first_len]);
+            pending.drain(..length);
             return Ok(length);
         }
         self.read_raw(data)
@@ -162,9 +164,13 @@ impl Session {
             if self.prefetch()? && payload {
                 bail!("Worker returned a result before accepting the complete payload");
             }
+            let mut progressed = false;
             match self.write(data) {
                 Ok(0) => bail!("Worker stopped accepting input"),
-                Ok(length) => data = &data[length..],
+                Ok(length) => {
+                    data = &data[length..];
+                    progressed = true;
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -175,7 +181,7 @@ impl Session {
             if Instant::now() >= deadline {
                 bail!("Worker input transfer timed out");
             }
-            if !data.is_empty() {
+            if !data.is_empty() && !progressed {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -204,12 +210,16 @@ impl Session {
     ) -> Result<()> {
         while !data.is_empty() {
             self.diagnostics(diagnostics)?;
+            let mut progressed = false;
             match self.read(data) {
                 Ok(0) => {
                     self.diagnostics(diagnostics)?;
                     bail!("Worker closed its response stream");
                 }
-                Ok(length) => data = &mut data[length..],
+                Ok(length) => {
+                    data = &mut data[length..];
+                    progressed = true;
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -220,7 +230,7 @@ impl Session {
             if Instant::now() >= deadline {
                 bail!("Worker response timed out");
             }
-            if !data.is_empty() {
+            if !data.is_empty() && !progressed {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -237,10 +247,17 @@ impl Session {
         if length == 0 || length > rustsible_protocol::MAX_RESPONSE_BYTES {
             bail!("Worker response exceeds its bound");
         }
-        let mut frame = vec![0; length + 4];
-        frame[..4].copy_from_slice(&header);
-        self.receive_exact(&mut frame[4..], deadline, diagnostics)?;
-        rustsible_protocol::decode(&frame, rustsible_protocol::MAX_RESPONSE_BYTES)
+        let mut frame: Vec<u8> = std::mem::take(self.pending()).into();
+        if frame.len() > length {
+            bail!("Trailing bytes after worker response");
+        }
+        while frame.len() < length {
+            let mut buffer = [0; 8192];
+            let count = (length - frame.len()).min(buffer.len());
+            self.receive_exact(&mut buffer[..count], deadline, diagnostics)?;
+            frame.extend_from_slice(&buffer[..count]);
+        }
+        serde_json::from_slice(&frame).context("Invalid worker response frame")
     }
     pub fn shutdown(&mut self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -255,7 +272,10 @@ impl Session {
             match closed {
                 Ok(()) => break,
                 Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) && Instant::now() < deadline =>
                 {
                     std::thread::sleep(Duration::from_millis(2))
                 }
@@ -269,7 +289,11 @@ impl Session {
             match self.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
                 Err(error) => return Err(error).context("Cannot drain worker during cleanup"),
             }
             if Instant::now() >= deadline {

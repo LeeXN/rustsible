@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+bash "$repo_dir/tests/managers/snapshot-test.sh"
 controller=$(realpath -- "$1")
 workers=$(realpath -- "$2")
 manager=${3:?expected dnf, yum, zypper or pacman}
@@ -35,6 +36,7 @@ container=$(docker run -d --rm --network none "rustsible-manager-$manager:local"
 docker exec "$container" mkdir -p /opt/rustsible/workers
 docker cp "$controller" "$container:/opt/rustsible/rustsible" >/dev/null
 docker cp "$workers/." "$container:/opt/rustsible/workers/" >/dev/null
+docker cp "$repo_dir/tests/managers/snapshot.sh" "$container:/opt/rustsible/snapshot.sh" >/dev/null
 docker exec "$container" sh -eu -c '
     chmod +x /opt/rustsible/rustsible /opt/rustsible/workers/rustsible-worker-*
     printf "localhost ansible_connection=local\n" > /opt/rustsible/inventory
@@ -74,20 +76,8 @@ EOF
     docker cp "$fixture/task.yml" "$container:/opt/rustsible/task.yml" >/dev/null
 }
 snapshot() {
-    docker exec "$container" sh -eu -c '
-        walk() {
-            for path in "$1"/* "$1"/.[!.]*; do
-                [ -e "$path" ] || continue
-                # Berkeley DB coordination regions change even for rpm -q;
-                # persistent package indexes and payload/cache bytes must not.
-                case "$path" in */__db.*) continue;; esac
-                if [ -d "$path" ]; then walk "$path"; elif [ -f "$path" ]; then sha256sum "$path"; fi
-            done
-        }
-        for dir in /var/cache/dnf /var/cache/yum /var/cache/zypp /var/lib/pacman /var/lib/rpm /usr/lib/sysimage/rpm; do
-            [ ! -d "$dir" ] || walk "$dir"
-        done
-    ' | sort
+    docker exec "$container" sh /opt/rustsible/snapshot.sh \
+        /var/cache/dnf /var/cache/yum /var/cache/zypp /var/lib/pacman /var/lib/rpm /usr/lib/sysimage/rpm | LC_ALL=C sort
 }
 versions() {
     docker exec "$container" sh -eu -c '

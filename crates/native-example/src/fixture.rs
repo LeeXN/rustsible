@@ -38,6 +38,9 @@ fn main() -> Result<()> {
                 let before = std::fs::read(path).ok();
                 let changed = before.as_deref() != Some(content.as_bytes());
                 let mut values = std::collections::HashMap::new();
+                if call.no_log {
+                    values.insert("saw_no_log".into(), serde_yaml::Value::Bool(true));
+                }
                 if changed && call.diff {
                     values.insert("diff".into(), serde_yaml::to_value(serde_json::json!({"before":before.as_deref().map(|bytes|String::from_utf8_lossy(&bytes[..bytes.len().min(65536)]).to_string()),"after":content.chars().take(65536).collect::<String>(),"native_fixture":true}))?);
                 }

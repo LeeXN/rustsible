@@ -636,11 +636,11 @@ impl Task {
                                 ))
                             })
                             .collect::<Result<HashMap<_, _>>>()?;
-                        match Builtin::lookup(&self.module)? {
-                            Builtin::SetFact => {
+                        match Builtin::lookup(&self.module) {
+                            Ok(Builtin::SetFact) => {
                                 crate::inventory::host::merge_variable_layer(&mut data, &variables)
                             }
-                            Builtin::IncludeVars => {
+                            Ok(Builtin::IncludeVars) => {
                                 for key in variables.keys() {
                                     if !runtime.registered.contains_key(key) {
                                         data.remove(key);
@@ -655,7 +655,13 @@ impl Task {
                                     &runtime.extra,
                                 );
                             }
-                            _ => {}
+                            _ => {
+                                crate::playbook::Play::merge_facts(&mut data, facts)?;
+                                crate::inventory::host::merge_variable_layer(
+                                    &mut data,
+                                    &runtime.registered,
+                                );
+                            }
                         }
                     }
                 }
@@ -754,7 +760,10 @@ impl Task {
             let failed_count = results.iter().filter(|result| result.failed).count();
             let changed_count = results.iter().filter(|result| result.changed).count();
             let skipped_count = results.iter().filter(|result| result.skipped).count();
-            let ok_count = results.len() - failed_count - skipped_count;
+            let ok_count = results
+                .iter()
+                .filter(|result| !result.failed && !result.skipped)
+                .count();
             final_result.msg = format!(
                 "ok={} changed={} failed={} skipped={} iterations={}",
                 ok_count,
@@ -1235,8 +1244,7 @@ impl Task {
                 *variables =
                     crate::playbook::templar::resolve_definitions(&definitions, variables)?;
             }
-            Ok(Builtin::Setup) => crate::playbook::Play::merge_facts(variables, facts)?,
-            _ => {}
+            _ => crate::playbook::Play::merge_facts(variables, facts)?,
         }
         Ok(())
     }

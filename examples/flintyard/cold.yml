@@ -1,0 +1,9 @@
+- name: One read-only remote command
+  hosts: benchmark
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - name: Run true
+      ansible.builtin.command:
+        argv: [/usr/bin/true]
+      changed_when: false

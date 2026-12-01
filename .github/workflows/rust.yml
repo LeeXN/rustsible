@@ -39,11 +39,11 @@ jobs:
       - name: Verify bilingual documentation and generated references
         run: cargo run --locked --example docs -- --check
       - name: Run tests
-        run: cargo test --workspace --all-targets --all-features --locked
+        run: (umask 022; cargo test --workspace --all-targets --all-features --locked)
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
       - name: Enforce line coverage baseline
-        run: cargo llvm-cov --workspace --all-targets --all-features --locked --fail-under-lines 80
+        run: (umask 022; cargo llvm-cov --workspace --all-targets --all-features --locked --fail-under-lines 80)
       - name: Build release binary
         run: cargo build --workspace --release --all-features --locked
 

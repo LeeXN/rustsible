@@ -12,12 +12,12 @@ use std::{
 };
 fn fixture() -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
-    Ok(executable
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("rustsible-extension-fixture"))
+    executable
+        .ancestors()
+        .map(|directory| directory.join("rustsible-extension-fixture"))
+        .filter(|path| path.is_file())
+        .last()
+        .context("Build the workspace before extension tests")
 }
 fn definition(name: &str, params: &[(&str, T, bool)]) -> Definition {
     Definition {
@@ -254,7 +254,7 @@ fn configured_native_modules_run_through_ad_hoc_playbook_and_async() -> Result<(
     );
     assert_eq!(fs::read_to_string(&path)?, "configured-native");
     assert_eq!(fs::read_dir(root.join("jobs"))?.count(), 0);
-    fs::write(root.join("site.yml"),format!("- hosts: all\n  gather_facts: false\n  tasks:\n    - fixture.native.write:\n        path: '{}'\n        content: playbook-native\n      register: written\n    - assert:\n        that: written.changed\n",path.display()))?;
+    fs::write(root.join("site.yml"),format!("- hosts: all\n  gather_facts: false\n  tasks:\n    - fixture.native.write:\n        path: '{}'\n        content: playbook-native-private-canary\n      no_log: true\n      register: written\n    - assert:\n        that:\n          - written.changed\n          - written.saw_no_log\n",path.display()))?;
     let actual = Command::new(env!("CARGO_BIN_EXE_rustsible"))
         .arg("--worker-dir")
         .arg(support::worker_bundle())
@@ -271,7 +271,8 @@ fn configured_native_modules_run_through_ad_hoc_playbook_and_async() -> Result<(
         String::from_utf8_lossy(&actual.stdout),
         String::from_utf8_lossy(&actual.stderr)
     );
-    assert_eq!(fs::read_to_string(&path)?, "playbook-native");
+    assert!(!String::from_utf8_lossy(&actual.stdout).contains("private-canary"));
+    assert_eq!(fs::read_to_string(&path)?, "playbook-native-private-canary");
     let large = serde_json::json!({"path":path,"content":"é".repeat(40000)}).to_string();
     let output = Command::new(env!("CARGO_BIN_EXE_rustsible"))
         .arg("--worker-dir")
@@ -540,6 +541,7 @@ fn default_native_store_authorization_cannot_be_forged_inside_a_repository() -> 
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_rustsible"))
             .env("HOME", &home)
+            .current_dir(root)
             .arg("--worker-dir")
             .arg(support::worker_bundle())
             .args(["ad-hoc", "localhost", "-i"])

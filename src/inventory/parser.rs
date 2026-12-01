@@ -134,7 +134,19 @@ fn parse_ini(content: &str) -> Result<Inventory> {
         }
         debug!("Processing non-empty INI inventory line {}", line_number);
 
-        if fields.len() == 1 && fields[0].starts_with('[') && fields[0].ends_with(']') {
+        let bracketed_ipv6 = fields[0]
+            .strip_prefix('[')
+            .and_then(|value| value.split_once(']'))
+            .is_some_and(|(host, _)| {
+                host.split('%')
+                    .next()
+                    .is_some_and(|address| address.parse::<std::net::Ipv6Addr>().is_ok())
+            });
+        if !bracketed_ipv6
+            && fields.len() == 1
+            && fields[0].starts_with('[')
+            && fields[0].ends_with(']')
+        {
             let header = &fields[0][1..fields[0].len() - 1];
             if header.is_empty() {
                 bail!("empty inventory group name on line {}", line_number);
@@ -158,7 +170,7 @@ fn parse_ini(content: &str) -> Result<Inventory> {
             });
             continue;
         }
-        if fields[0].starts_with('[') {
+        if fields[0].starts_with('[') && !bracketed_ipv6 {
             bail!("malformed inventory section header on line {}", line_number);
         }
 
@@ -395,9 +407,12 @@ fn add_yaml_host(
                 let key = yaml_key(key, &format!("variables for host '{}'", host_name))?;
                 validate_yaml_connection_variable(key, value)
                     .with_context(|| format!("invalid variable for YAML host '{}'", host_name))?;
-                let text = yaml_variable_value(value)?;
-                validate_connection_variable(key, &text, 0)
-                    .with_context(|| format!("invalid variable for YAML host '{}'", host_name))?;
+                if !crate::vault::is_value(value) {
+                    let text = yaml_variable_value(value)?;
+                    validate_connection_variable(key, &text, 0).with_context(|| {
+                        format!("invalid variable for YAML host '{}'", host_name)
+                    })?;
+                }
                 ensure_host(inventory, &host_name).set_typed_variable(key, value.clone());
             }
             Ok(())
@@ -417,9 +432,11 @@ fn parse_yaml_group_vars(inventory: &mut Inventory, group_name: &str, value: &Va
         let key = yaml_key(key, &format!("variables for group '{}'", group_name))?;
         validate_yaml_connection_variable(key, value)
             .with_context(|| format!("invalid variable for YAML group '{}'", group_name))?;
-        let text = yaml_variable_value(value)?;
-        validate_connection_variable(key, &text, 0)
-            .with_context(|| format!("invalid variable for YAML group '{}'", group_name))?;
+        if !crate::vault::is_value(value) {
+            let text = yaml_variable_value(value)?;
+            validate_connection_variable(key, &text, 0)
+                .with_context(|| format!("invalid variable for YAML group '{}'", group_name))?;
+        }
         ensure_group(inventory, group_name).set_typed_variable(key, value.clone());
     }
     Ok(())
@@ -603,7 +620,7 @@ pub(crate) fn validate_resolved_connection_variable(
         && !crate::extensions::Registry::current()
             .components()
             .connections
-            .contains_key(value)
+            .contains_key(value.trim().to_ascii_lowercase().as_str())
     {
         bail!("unsupported connection type for {}", key);
     }
@@ -773,6 +790,20 @@ mod tests {
         let error = parse_ini_host_line(&mut inventory, None, &[], 7).unwrap_err();
         assert!(error.to_string().contains("line 7"));
         assert!(error.to_string().contains("host name"));
+    }
+
+    #[test]
+    fn bracketed_ipv6_hosts_and_encrypted_connection_values_are_accepted() {
+        let ini = parse_ini("[nodes]\n[::1]\n[2001:db8::1]:2222 ansible_user=deploy\n").unwrap();
+        assert!(ini.hosts.contains_key("::1"));
+        assert_eq!(ini.hosts["2001:db8::1"].port().unwrap(), 2222);
+        let yaml = parse_yaml("all:\n  vars:\n    ansible_timeout: !vault encrypted\n  hosts:\n    node:\n      ansible_port: !vault encrypted\n").unwrap();
+        assert!(crate::vault::is_value(
+            yaml.hosts["node"].variables.get("ansible_port").unwrap()
+        ));
+        assert!(crate::vault::is_value(
+            yaml.groups["all"].variables.get("ansible_timeout").unwrap()
+        ));
     }
 
     #[test]

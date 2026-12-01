@@ -12,7 +12,7 @@ Unit tests cover parsing, validation, state and protocol. Local integrations ins
 
 ## Run local checks
 
-Build the workspace before integration/coverage so standalone workers and SDK peers exist. Tests create private temporary resources; ordinary Cargo tests do not require Python. Use the [contribution checks](contributing.md#checks). Documentation tests run curated local examples twice and compare check snapshots.
+Build the workspace before integration/coverage so standalone workers and SDK peers exist. Run the tests with `umask 022` or a more restrictive mask: test fixtures inherit the process mask, and group-writable staging directories without the sticky bit are deliberately rejected. Ordinary Cargo tests do not require Python. Use the [contribution checks](contributing.md#checks). Documentation tests run curated local examples twice and compare check snapshots.
 
 <a id="ssh"></a>
 
@@ -26,6 +26,14 @@ bash tests/ssh/run.sh CONTROLLER WORKERS async glibc
 bash tests/ssh/run.sh CONTROLLER WORKERS network glibc HTTP_FIXTURE
 bash tests/managers/run.sh CONTROLLER WORKERS dnf
 bash tests/managers/upstart.sh CONTROLLER WORKERS HTTP_FIXTURE
+```
+
+The optional Firecracker/SSH regression accepts an inventory containing disposable `node1` and `node2` hosts, with SSH credentials and known-host keys configured, and a matching worker bundle. It creates and removes test data under `/tmp`; use targets where Python is unavailable to verify the Python-free execution path:
+
+```bash
+RUSTSIBLE_VM_INVENTORY=/path/to/inventory \
+RUSTSIBLE_VM_WORKER_DIR=/path/to/workers \
+  cargo test --locked --test firecracker_regression
 ```
 
 <a id="reference"></a>

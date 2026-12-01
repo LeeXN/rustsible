@@ -26,8 +26,8 @@ Target worker. check: skip; diff: false; async: false.
 | `return_content` | boolean | false | Return UTF-8 content; unexpected status also returns bounded content. |
 | `validate_certs` | boolean | true | Validate the target TLS chain. |
 | `use_proxy` | boolean | true | Use target proxy environment. |
-| `ca_path` | string | target trust roots | Additional PEM CA file. |
-| `follow_redirects` | string | safe | none, safe (GET/HEAD), or all; at most 10 redirects. |
+| `ca_path` | string | target trust roots | PEM CA file; when specified, only its certificates are trusted instead of system roots. |
+| `follow_redirects` | string | safe | none, safe (GET/HEAD), or all; at most 10 redirects; HTTPS-to-HTTP downgrades and scheme changes on the same host and port are refused. |
 | `url_username` | string | — | HTTP Basic username; user is an alias. |
 | `url_password` | string | — | HTTP Basic password; password is an alias. |
 | `user` | string | — | HTTP username alias for url_username. |

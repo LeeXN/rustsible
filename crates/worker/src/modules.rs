@@ -33,6 +33,10 @@ pub fn execute(
             result
         }
     };
+    result.no_log |= request.no_log;
+    if request.module == "uri" {
+        result.no_log |= crate::http::private(&request.args);
+    }
     crate::diff::finish(request, payload, before, &mut result);
     result
 }

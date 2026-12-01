@@ -8,6 +8,7 @@ use rustsible_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     fs::OpenOptions,
     io::{self, Read, Write},
     os::{
@@ -36,9 +37,12 @@ struct Pipes {
     diagnostic: ChildStderr,
     diagnostic_bytes: usize,
     deadline: Instant,
+    pending: VecDeque<u8>,
+    frame_limit: usize,
+    reaped: bool,
 }
 impl Pipes {
-    fn spawn(mut command: Command, timeout: Duration) -> Result<Self> {
+    fn spawn(mut command: Command, timeout: Duration, frame_limit: usize) -> Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -46,25 +50,38 @@ impl Pipes {
             .process_group(0)
             .spawn()
             .context("Cannot start native extension process")?;
-        let input = child.stdin.take().context("Missing extension input")?;
-        let output = child.stdout.take().context("Missing extension output")?;
-        let diagnostic = child
-            .stderr
-            .take()
-            .context("Missing extension diagnostics")?;
-        for fd in [
-            input.as_raw_fd(),
-            output.as_raw_fd(),
-            diagnostic.as_raw_fd(),
-        ] {
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-            {
+        let setup = (|| -> Result<_> {
+            let input = child.stdin.take().context("Missing extension input")?;
+            let output = child.stdout.take().context("Missing extension output")?;
+            let diagnostic = child
+                .stderr
+                .take()
+                .context("Missing extension diagnostics")?;
+            for fd in [
+                input.as_raw_fd(),
+                output.as_raw_fd(),
+                diagnostic.as_raw_fd(),
+            ] {
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                if flags < 0
+                    || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+                {
+                    return Err(io::Error::last_os_error().into());
+                }
+            }
+            Ok((input, output, diagnostic))
+        })();
+        let (input, output, diagnostic) = match setup {
+            Ok(pipes) => pipes,
+            Err(error) => {
+                unsafe {
+                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(io::Error::last_os_error().into());
+                return Err(error);
             }
-        }
+        };
         Ok(Self {
             child,
             input: Some(input),
@@ -72,7 +89,43 @@ impl Pipes {
             diagnostic,
             diagnostic_bytes: 0,
             deadline: Instant::now() + timeout,
+            pending: VecDeque::new(),
+            frame_limit,
+            reaped: false,
         })
+    }
+    fn prefetch(&mut self) -> Result<bool> {
+        let mut bytes = [0; 8192];
+        match self.output.read(&mut bytes) {
+            Ok(0) => Ok(false),
+            Ok(length) => {
+                if self.pending.len() + length > self.frame_limit + 4 {
+                    bail!("Native extension result exceeded its frame bound");
+                }
+                self.pending.extend(&bytes[..length]);
+                if self.pending.len() >= 4 {
+                    let length = u32::from_be_bytes([
+                        self.pending[0],
+                        self.pending[1],
+                        self.pending[2],
+                        self.pending[3],
+                    ]) as usize;
+                    if length == 0 || length > self.frame_limit || self.pending.len() > length + 4 {
+                        bail!("Native extension result exceeded its frame bound");
+                    }
+                }
+                Ok(true)
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
     fn pump(&mut self) -> Result<()> {
         let mut buffer = [0u8; 4096];
@@ -100,6 +153,7 @@ impl Pipes {
         let mut remaining = bytes.as_slice();
         while !remaining.is_empty() {
             self.pump()?;
+            let mut progressed = self.prefetch()?;
             match self
                 .input
                 .as_mut()
@@ -107,7 +161,10 @@ impl Pipes {
                 .write(remaining)
             {
                 Ok(0) => bail!("Native extension closed input"),
-                Ok(length) => remaining = &remaining[length..],
+                Ok(length) => {
+                    remaining = &remaining[length..];
+                    progressed = true;
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -115,7 +172,7 @@ impl Pipes {
                     ) => {}
                 Err(error) => return Err(error.into()),
             }
-            if !remaining.is_empty() {
+            if !remaining.is_empty() && !progressed {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -124,9 +181,24 @@ impl Pipes {
     fn read_exact(&mut self, mut output: &mut [u8]) -> Result<()> {
         while !output.is_empty() {
             self.pump()?;
-            match self.output.read(output) {
+            let read = if self.pending.is_empty() {
+                self.output.read(output)
+            } else {
+                let length = output.len().min(self.pending.len());
+                let (first, second) = self.pending.as_slices();
+                let first_len = first.len().min(length);
+                output[..first_len].copy_from_slice(&first[..first_len]);
+                output[first_len..length].copy_from_slice(&second[..length - first_len]);
+                self.pending.drain(..length);
+                Ok(length)
+            };
+            let mut progressed = false;
+            match read {
                 Ok(0) => bail!("Native extension closed its result stream"),
-                Ok(length) => output = &mut output[length..],
+                Ok(length) => {
+                    output = &mut output[length..];
+                    progressed = true;
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -134,7 +206,7 @@ impl Pipes {
                     ) => {}
                 Err(error) => return Err(error.into()),
             }
-            if !output.is_empty() {
+            if !output.is_empty() && !progressed {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -150,10 +222,19 @@ impl Pipes {
         if length == 0 || length > limit {
             bail!("Native extension result exceeded its frame bound");
         }
-        let mut frame = vec![0u8; length + 4];
-        frame[..4].copy_from_slice(&header);
-        self.read_exact(&mut frame[4..])?;
-        rustsible_protocol::decode(&frame, limit)
+        // If stdout was pumped while writing, reuse that allocation instead
+        // of retaining a full pending frame while allocating a second copy.
+        let mut frame: Vec<u8> = std::mem::take(&mut self.pending).into();
+        if frame.len() > length {
+            bail!("Trailing bytes after native extension result");
+        }
+        while frame.len() < length {
+            let mut buffer = [0u8; 8192];
+            let count = (length - frame.len()).min(buffer.len());
+            self.read_exact(&mut buffer[..count])?;
+            frame.extend_from_slice(&buffer[..count]);
+        }
+        serde_json::from_slice(&frame)
             .map_err(|_| anyhow::anyhow!("Malformed native extension result"))
     }
     fn finish(&mut self) -> Result<()> {
@@ -161,6 +242,7 @@ impl Pipes {
         loop {
             self.pump()?;
             if let Some(status) = self.child.try_wait()? {
+                self.reaped = true;
                 if !status.success() {
                     bail!("Native extension process failed");
                 }
@@ -173,8 +255,13 @@ impl Pipes {
 impl Drop for Pipes {
     fn drop(&mut self) {
         self.input.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if !self.reaped {
+            unsafe {
+                libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -207,7 +294,11 @@ pub fn execute(invocation: &Invocation) -> ModuleResult {
         let path = format!("/proc/{}/fd/{}", std::process::id(), program.as_raw_fd());
         let mut command = Command::new(path);
         command.arg("--rustsible-extension");
-        let mut pipes = Pipes::spawn(command, Duration::from_millis(invocation.call.timeout_ms))?;
+        let mut pipes = Pipes::spawn(
+            command,
+            Duration::from_millis(invocation.call.timeout_ms),
+            MAX_RESULT_BYTES,
+        )?;
         pipes.send(&Probe {
             api_version: API_VERSION,
             name: invocation.definition.name.clone(),
@@ -274,6 +365,7 @@ pub fn invoke_controller(invocation: &Invocation) -> Result<ModuleResult> {
     let mut pipes = Pipes::spawn(
         command,
         Duration::from_millis(invocation.call.timeout_ms) + Duration::from_secs(5),
+        rustsible_protocol::MAX_RESPONSE_BYTES,
     )?;
     pipes.send(invocation)?;
     let response: Reply = pipes.receive_limit(rustsible_protocol::MAX_RESPONSE_BYTES)?;
@@ -287,4 +379,26 @@ pub fn handle_runner_mode() -> Option<Result<()>> {
     (std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("--native-extension-runner")))
     .then(runner_main)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pumps_stdout_while_sending_large_request() {
+        // The peer fills stdout before it reads its request. Without a duplex
+        // pump, both pipes fill and the invocation times out.
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(
+            r#"printf '\000\004\000\002"'; head -c 262144 /dev/zero | tr '\000' x; printf '"'; cat >/dev/null"#,
+        );
+        let mut pipes = Pipes::spawn(command, Duration::from_secs(10), MAX_RESULT_BYTES).unwrap();
+        pipes.send(&"y".repeat(1024 * 1024)).unwrap();
+        pipes.input.take();
+        let response: String = pipes.receive().unwrap();
+        assert_eq!(response.len(), 262144);
+        assert!(response.bytes().all(|byte| byte == b'x'));
+        pipes.finish().unwrap();
+    }
 }

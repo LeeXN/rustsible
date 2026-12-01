@@ -13,10 +13,17 @@ use rustsible_protocol::extension::{Artifact, Call, Collection, Definition, Kind
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
+    ffi::CString,
     fs::{self, File, OpenOptions},
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    io::{self, Read},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+    },
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 pub(crate) use template::register as register_template;
@@ -38,13 +45,14 @@ pub struct Registry {
 #[derive(Debug)]
 struct Loaded {
     root: PathBuf,
+    directory: Arc<File>,
     manifest: Option<Collection>,
     native: bool,
 }
 #[derive(Debug, Clone)]
 pub struct Native {
     pub definition: Definition,
-    root: PathBuf,
+    directory: Arc<File>,
     artifacts: BTreeMap<String, Artifact>,
 }
 #[derive(Serialize, Deserialize)]
@@ -54,6 +62,90 @@ pub(crate) struct Receipt {
     pub collection: String,
     pub manifest_sha256: String,
     pub files: BTreeMap<String, String>,
+}
+
+/// Walk from a pinned root using openat: neither a symlink nor a renamed
+/// ancestor may redirect a trusted collection read or installation.
+fn open_directory(path: &Path, create: bool) -> Result<File> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut directory = File::open("/")?;
+    rustsible_native::protection::ensure_safe_directory(&directory)?;
+    for component in absolute.components() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => CString::new(name.as_bytes())?,
+            _ => bail!("Collection directory cannot contain parent components"),
+        };
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 && create && io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
+            if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error.into());
+                }
+            }
+            fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+        }
+        if fd < 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!("Cannot safely open collection directory {}", path.display())
+            });
+        }
+        directory = unsafe { File::from_raw_fd(fd) };
+        rustsible_native::protection::ensure_safe_directory(&directory)?;
+    }
+    Ok(directory)
+}
+
+fn open_relative_file(directory: &File, relative: &Path) -> Result<File> {
+    let mut parent = directory.try_clone()?;
+    let mut parts = relative.components().peekable();
+    while let Some(component) = parts.next() {
+        let Component::Normal(name) = component else {
+            bail!("Invalid collection file path");
+        };
+        let name = CString::new(name.as_bytes())?;
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | if parts.peek().is_some() {
+                libc::O_DIRECTORY
+            } else {
+                libc::O_NONBLOCK
+            };
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error()).context("Cannot safely open collection file");
+        }
+        let opened = unsafe { File::from_raw_fd(fd) };
+        if parts.peek().is_some() {
+            rustsible_native::protection::ensure_safe_directory(&opened)?;
+            parent = opened;
+        } else {
+            if !opened.metadata()?.is_file() {
+                bail!("Collection file must be a regular file");
+            }
+            return Ok(opened);
+        }
+    }
+    bail!("Empty collection file path")
+}
+
+fn read_limited(file: File, limit: usize) -> Result<Vec<u8>> {
+    if !file.metadata()?.is_file() {
+        bail!("Collection metadata must be a regular file");
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        bail!("Collection metadata exceeds its size bound");
+    }
+    Ok(bytes)
 }
 impl PartialEq for Registry {
     fn eq(&self, other: &Self) -> bool {
@@ -92,11 +184,6 @@ impl Registry {
                 receipt: false,
             })
             .collect::<Vec<_>>();
-        roots.push(SearchRoot {
-            path: project.join("collections"),
-            native: false,
-            receipt: false,
-        });
         if let Some(home) = std::env::var_os("HOME") {
             roots.push(SearchRoot {
                 path: PathBuf::from(home).join(".rustsible/collections"),
@@ -104,6 +191,11 @@ impl Registry {
                 receipt: true,
             });
         }
+        roots.push(SearchRoot {
+            path: project.join("collections"),
+            native: false,
+            receipt: false,
+        });
         let mut registry = Self {
             roots,
             compiled: Default::default(),
@@ -150,6 +242,11 @@ impl Registry {
                         namespace.file_name().to_string_lossy(),
                         collection.file_name().to_string_lossy()
                     );
+                    if rustsible_protocol::extension::validate_name(&format!("{id}.collection"))
+                        .is_err()
+                    {
+                        continue;
+                    }
                     if root.receipt && trust::Trust::read()?.contains(&root.path, &id).is_none() {
                         continue;
                     }
@@ -184,9 +281,35 @@ impl Registry {
             if !fs::symlink_metadata(&path)?.is_dir() {
                 bail!("Collection root must be a real directory");
             }
-            reject_python(&path)?;
-            let manifest = if path.join(MANIFEST).is_file() {
-                let manifest: Collection = read_json(&path.join(MANIFEST))?;
+            // Hold the same authorization lock while parsing, verifying and
+            // caching the collection, rather than reading a different manifest
+            // from the one which was authorized.
+            let authorization = if source.receipt {
+                Some(trust::Trust::read()?)
+            } else {
+                None
+            };
+            let directory = Arc::new(if source.native {
+                open_directory(&path, false)?
+            } else {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(&path)?
+            });
+            let pinned = PathBuf::from(format!("/proc/self/fd/{}/.", directory.as_raw_fd()));
+            reject_python(&pinned)?;
+            let manifest_bytes = if pinned.join(MANIFEST).exists() {
+                Some(read_limited(
+                    open_relative_file(&directory, Path::new(MANIFEST))?,
+                    1024 * 1024,
+                )?)
+            } else {
+                None
+            };
+            let manifest = if let Some(bytes) = &manifest_bytes {
+                let manifest: Collection =
+                    serde_json::from_slice(bytes).context("Invalid native collection metadata")?;
                 manifest.validate()?;
                 if manifest.id() != id {
                     bail!("Collection identity differs from its directory");
@@ -195,29 +318,33 @@ impl Registry {
             } else {
                 None
             };
-            let authorization = if source.receipt {
-                Some(trust::Trust::read()?)
-            } else {
-                None
-            };
             let expected = authorization
                 .as_ref()
                 .and_then(|trust| trust.contains(&source.path, id));
             let native = source.native && (!source.receipt || expected.is_some());
             if source.receipt && native {
-                let receipt: Receipt = read_json_limit(&path.join(RECEIPT), 64 * 1024 * 1024)
-                    .context("Native collection must be explicitly installed")?;
+                let receipt_bytes = read_limited(
+                    open_relative_file(&directory, Path::new(RECEIPT))?,
+                    64 * 1024 * 1024,
+                )
+                .context("Native collection must be explicitly installed")?;
+                let receipt: Receipt = serde_json::from_slice(&receipt_bytes)
+                    .context("Invalid native collection receipt")?;
                 if receipt.format != 1
                     || expected != Some(receipt.manifest_sha256.as_str())
                     || receipt.collection != id
-                    || rustsible_protocol::sha256(&mut File::open(path.join(MANIFEST))?)?
-                        != receipt.manifest_sha256
+                    || rustsible_protocol::sha256(
+                        &mut manifest_bytes
+                            .as_deref()
+                            .context("Missing installed collection manifest")?,
+                    )? != receipt.manifest_sha256
                 {
                     bail!("Installed collection receipt/manifest mismatch");
                 }
                 for (relative, digest) in &receipt.files {
                     let relative = rustsible_protocol::extension::relative_path(relative)?;
-                    if rustsible_protocol::sha256(&mut File::open(path.join(relative))?)? != *digest
+                    if rustsible_protocol::sha256(&mut open_relative_file(&directory, &relative)?)?
+                        != *digest
                     {
                         bail!("Installed collection file checksum mismatch");
                     }
@@ -225,6 +352,7 @@ impl Registry {
             }
             let loaded = Arc::new(Loaded {
                 root: path.canonicalize()?,
+                directory,
                 manifest,
                 native,
             });
@@ -233,7 +361,7 @@ impl Registry {
                     for entry in &manifest.extensions {
                         let native = Native {
                             definition: entry.definition.clone(),
-                            root: loaded.root.clone(),
+                            directory: loaded.directory.clone(),
                             artifacts: entry.artifacts.clone(),
                         };
                         for arch in native.artifacts.keys() {
@@ -272,7 +400,7 @@ impl Registry {
         }
         Ok(Arc::new(Native {
             definition: entry.definition.clone(),
-            root: loaded.root.clone(),
+            directory: loaded.directory.clone(),
             artifacts: entry.artifacts.clone(),
         }))
     }
@@ -378,26 +506,7 @@ impl Native {
             .get(arch)
             .context("Native component does not support the target architecture")?;
         let relative = rustsible_protocol::extension::relative_path(&artifact.path)?;
-        let root = self.root.canonicalize()?;
-        let path = root.join(relative);
-        if !path.canonicalize()?.starts_with(&root) {
-            bail!("Native executable path escapes its collection");
-        }
-        let mut parent = path.parent();
-        while let Some(directory) = parent.filter(|directory| directory.starts_with(&root)) {
-            let metadata = fs::symlink_metadata(directory)?;
-            if !metadata.is_dir()
-                || (metadata.uid() != 0 && metadata.uid() != unsafe { libc::geteuid() })
-                || metadata.mode() & 0o022 != 0
-            {
-                bail!("Unsafe native executable directory");
-            }
-            parent = directory.parent();
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
+        let mut file = open_relative_file(&self.directory, &relative)?;
         let metadata = file.metadata()?;
         if metadata.uid() != 0 && metadata.uid() != unsafe { libc::geteuid() }
             || metadata.mode() & 0o022 != 0
@@ -420,20 +529,77 @@ pub(crate) fn read_json_limit<T: serde::de::DeserializeOwned>(
     path: &Path,
     limit: usize,
 ) -> Result<T> {
-    let mut bytes = Vec::new();
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    if !file.metadata()?.is_file() {
-        bail!("Collection metadata must be a regular file");
-    }
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        bail!("Collection metadata exceeds 1 MiB");
-    }
+    let bytes = read_limited(file, limit)?;
     serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Invalid native collection metadata"))
+}
+
+#[cfg(test)]
+mod secure_path_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn collection_paths_are_pinned_and_reject_links_and_fifos() {
+        let temporary = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let original = temporary.path().join("collection");
+        fs::create_dir(&original).unwrap();
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(original.join("manifest"), b"authorized").unwrap();
+        let directory = open_directory(&original, false).unwrap();
+        let moved = temporary.path().join("moved");
+        fs::rename(&original, &moved).unwrap();
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("manifest"), b"attacker").unwrap();
+        assert_eq!(
+            read_limited(
+                open_relative_file(&directory, Path::new("manifest")).unwrap(),
+                128
+            )
+            .unwrap(),
+            b"authorized"
+        );
+
+        symlink(&original, moved.join("link")).unwrap();
+        assert!(open_relative_file(&directory, Path::new("link/manifest")).is_err());
+        assert!(open_directory(&moved.join("link/new"), true).is_err());
+        assert!(!original.join("new").exists());
+
+        let fifo = CString::new(moved.join("pipe").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(open_relative_file(&directory, Path::new("pipe")).is_err());
+    }
+
+    #[test]
+    fn invalid_collection_names_are_ignored_and_role_python_is_rejected() {
+        let temporary = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let invalid = temporary.path().join("ansible_collections/bad!/name");
+        fs::create_dir_all(&invalid).unwrap();
+        fs::write(invalid.join(MANIFEST), b"{}").unwrap();
+        let registry = Registry {
+            roots: vec![SearchRoot {
+                path: temporary.path().to_owned(),
+                native: true,
+                receipt: false,
+            }],
+            ..Default::default()
+        };
+        assert!(registry.native_collections().unwrap().is_empty());
+        let role_plugin = temporary.path().join("roles/demo/filter_plugins");
+        fs::create_dir_all(&role_plugin).unwrap();
+        fs::write(role_plugin.join("unsupported.py"), b"pass").unwrap();
+        assert!(reject_python(temporary.path()).is_err());
+    }
 }
 fn reject_python(root: &Path) -> Result<()> {
     fn scan(path: &Path, depth: usize) -> Result<()> {
@@ -468,6 +634,29 @@ fn reject_python(root: &Path) -> Result<()> {
     }
     scan(&root.join("plugins"), 0)?;
     scan(&root.join("library"), 0)?;
+    let roles = root.join("roles");
+    if roles.exists() {
+        if !fs::symlink_metadata(&roles)?.is_dir() {
+            bail!("Collection roles must be a real directory");
+        }
+        for role in fs::read_dir(roles)? {
+            let role = role?;
+            if role.file_type()?.is_symlink() {
+                bail!("Collection role links are unsupported");
+            }
+            if !role.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(role.path())? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name == "library" || name.ends_with("_plugins") {
+                    scan(&entry.path(), 0)?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 

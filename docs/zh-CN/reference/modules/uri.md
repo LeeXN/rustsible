@@ -26,8 +26,8 @@
 | `return_content` | boolean | false | 返回 UTF-8 内容；非预期状态也返回有界内容。 |
 | `validate_certs` | boolean | true | 校验目标 TLS 证书链。 |
 | `use_proxy` | boolean | true | 使用目标代理环境。 |
-| `ca_path` | string | 目标信任根 | 额外 PEM CA 文件。 |
-| `follow_redirects` | string | safe | none、safe（GET/HEAD）、all；最多 10 次跳转。 |
+| `ca_path` | string | 目标信任根 | PEM CA 文件；指定后只信任该文件中的 CA，不再使用系统根证书。 |
+| `follow_redirects` | string | safe | none、safe（GET/HEAD）、all；最多 10 次跳转，拒绝 HTTPS 降级到 HTTP，也拒绝主机和端口不变的协议变更。 |
 | `url_username` | string | — | HTTP Basic 用户名，user 为别名。 |
 | `url_password` | string | — | HTTP Basic 密码，password 为别名。 |
 | `user` | string | — | url_username 的 HTTP 用户名别名。 |

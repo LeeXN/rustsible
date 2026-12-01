@@ -2,10 +2,11 @@
 //! They are only overlaid onto an ephemeral connection snapshot in the runtime.
 use anyhow::{bail, Context, Result};
 use std::{fs::OpenOptions, os::fd::AsRawFd};
+use zeroize::Zeroizing;
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Credentials {
-    ssh: Option<String>,
-    escalation: Option<String>,
+    ssh: Option<Zeroizing<String>>,
+    escalation: Option<Zeroizing<String>>,
 }
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -19,9 +20,11 @@ impl std::fmt::Debug for Credentials {
 impl Credentials {
     pub fn read(ssh: bool, escalation: bool) -> Result<Self> {
         Ok(Self {
-            ssh: ssh.then(|| prompt("SSH password: ")).transpose()?,
+            ssh: ssh
+                .then(|| prompt("SSH password: ").map(Zeroizing::new))
+                .transpose()?,
             escalation: escalation
-                .then(|| prompt("BECOME password: "))
+                .then(|| prompt("BECOME password: ").map(Zeroizing::new))
                 .transpose()?,
         })
     }
@@ -31,14 +34,14 @@ impl Credentials {
             .as_ref()
             .filter(|_| config.get_ssh_password().is_none())
         {
-            config.set_private("ansible_password", password.clone());
+            config.set_private("ansible_password", password.to_string());
         }
         if let Some(password) = self
             .escalation
             .as_ref()
             .filter(|_| config.get_ssh_sudo_password().is_none())
         {
-            config.set_private("ansible_become_password", password.clone());
+            config.set_private("ansible_become_password", password.to_string());
         }
     }
 }
@@ -96,8 +99,8 @@ mod tests {
     #[test]
     fn prompted_credentials_are_redacted_and_declared_variables_keep_precedence() {
         let credentials = Credentials {
-            ssh: Some("prompt-ssh-canary".into()),
-            escalation: Some("prompt-sudo-canary".into()),
+            ssh: Some(Zeroizing::new("prompt-ssh-canary".into())),
+            escalation: Some(Zeroizing::new("prompt-sudo-canary".into())),
         };
         assert!(!format!("{credentials:?}").contains("canary"));
         let mut config = super::super::config::ConnectionConfig::from_context(

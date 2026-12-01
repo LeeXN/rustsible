@@ -6,7 +6,7 @@
 
 ## Work from behavior
 
-Read all callers, shared validators and the relevant tests before editing. Fix shared behavior once rather than adding frontend-specific patches. The Rust API is0.1 and can change deliberately; executable extension API/version checks are explicit. Keep secrets out of argv/logs and never use a private deployment as an implicit test target.
+Read all callers, shared validators and the relevant tests before editing. Fix shared behavior once rather than adding frontend-specific patches. The Rust API is pre-1.0 and can change deliberately; executable extension API/version checks are explicit. Keep secrets out of argv/logs and never use a private deployment as an implicit test target.
 
 <a id="checks"></a>
 
@@ -16,9 +16,9 @@ Read all callers, shared validators and the relevant tests before editing. Fix s
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo build --workspace --all-features --locked
-cargo test --workspace --all-targets --all-features --locked
+(umask 022; cargo test --workspace --all-targets --all-features --locked)
 cargo run --locked --example docs -- --check
-cargo llvm-cov --workspace --all-targets --all-features --locked --fail-under-lines 80
+(umask 022; cargo llvm-cov --workspace --all-targets --all-features --locked --fail-under-lines 80)
 cargo build --workspace --release --all-features --locked
 cargo audit
 ```

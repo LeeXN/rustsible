@@ -1,0 +1,59 @@
+- name: Mixed configuration and file transfer
+  hosts: benchmark
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - name: Create the benchmark directory
+      ansible.builtin.file:
+        path: '{{ bench_root }}'
+        state: directory
+        mode: '0750'
+    - name: Write a small configuration
+      ansible.builtin.copy:
+        content: "service=rustsible-benchmark\n"
+        dest: '{{ bench_root }}/service.conf'
+        mode: '0640'
+    - name: Set a configuration line
+      ansible.builtin.lineinfile:
+        path: '{{ bench_root }}/settings.conf'
+        line: workers=4
+        create: true
+        mode: '0640'
+    - name: Render a configuration template
+      ansible.builtin.template:
+        src: '{{ bench_template }}'
+        dest: '{{ bench_root }}/rendered.conf'
+        mode: '0640'
+    - name: Transfer a 4 MiB file
+      ansible.builtin.copy:
+        src: '{{ bench_payload }}'
+        dest: '{{ bench_root }}/payload.bin'
+        mode: '0640'
+    - name: Read file metadata and checksum
+      ansible.builtin.stat:
+        path: '{{ bench_root }}/payload.bin'
+        checksum_algorithm: sha1
+      register: payload_stat
+    - name: Verify the transferred file
+      ansible.builtin.assert:
+        that:
+          - payload_stat.stat.size == 4194304
+          - payload_stat.stat.checksum == bench_payload_sha1
+    - name: Remote command 1
+      ansible.builtin.command: {argv: [/usr/bin/true]}
+      changed_when: false
+    - name: Remote command 2
+      ansible.builtin.command: {argv: [/usr/bin/true]}
+      changed_when: false
+    - name: Remote command 3
+      ansible.builtin.command: {argv: [/usr/bin/true]}
+      changed_when: false
+    - name: Remote command 4
+      ansible.builtin.command: {argv: [/usr/bin/true]}
+      changed_when: false
+    - name: Remote command 5
+      ansible.builtin.command: {argv: [/usr/bin/true]}
+      changed_when: false
+    - name: Remote command 6
+      ansible.builtin.command: {argv: [/usr/bin/true]}
+      changed_when: false
