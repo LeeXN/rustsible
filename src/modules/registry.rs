@@ -13,6 +13,7 @@ pub struct Invocation {
     check: bool,
     environment: std::collections::BTreeMap<String, String>,
     timeout_ms: Option<u64>,
+    no_log: bool,
     asynchronous: Option<(rustsible_protocol::AsyncSpec, u64)>,
 }
 
@@ -45,6 +46,7 @@ impl Invocation {
             check,
             environment: Default::default(),
             timeout_ms: None,
+            no_log: false,
             asynchronous: None,
         })
     }
@@ -58,6 +60,7 @@ impl Invocation {
         self
     }
     pub(crate) fn with_async(mut self, seconds: u64, poll: u64, no_log: bool) -> Result<Self> {
+        self.no_log = no_log;
         if seconds > 604800 || poll > 604800 {
             bail!("Async duration and poll interval must not exceed seven days");
         }
@@ -137,13 +140,14 @@ impl Invocation {
                 if self.timeout_ms.is_some() {
                     bail!("In-process compiled actions do not support task timeout");
                 }
-                let call = rustsible_protocol::extension::Call::new(
+                let mut call = rustsible_protocol::extension::Call::new(
                     &action.definition,
                     self.args.clone(),
                     self.check,
                     runtime.diff_enabled() && action.definition.capabilities.diff,
                     30000,
                 );
+                call.no_log = self.no_log || runtime.vault.used();
                 return (action.execute)(&call, vars);
             }
             if self.module == Builtin::Debug {
@@ -240,6 +244,7 @@ impl Invocation {
                 self.check,
                 timeout_ms,
             );
+            request.no_log = self.no_log || runtime.vault.used();
             if let crate::extensions::Module::Native(native) = &self.module {
                 request.module = "__native_extension".into();
                 request.extension = Some(native.definition.clone());
@@ -266,7 +271,9 @@ impl Invocation {
             ) {
                 let mut args = self.args.clone();
                 let mut source = if self.module == Builtin::Template {
-                    crate::worker::Source::bytes(super::template::render(&args, vars)?.into_bytes())
+                    crate::worker::Source::bytes(
+                        super::template::render(&args, vars, runtime.extra_vars())?.into_bytes(),
+                    )
                 } else if let Some(src) = args.get("src").and_then(Value::as_str) {
                     crate::worker::Source::file(src)?
                 } else {

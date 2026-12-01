@@ -120,6 +120,7 @@ fn run_with_control(
             may_modify,
             keep_services,
             watch_control,
+            main_pid,
             execute,
         )
         .unwrap_or_else(|error| {
@@ -144,11 +145,9 @@ fn run_with_control(
     if flags < 0
         || unsafe { libc::fcntl(input.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
     {
-        unsafe {
-            libc::kill(supervisor, libc::SIGTERM);
-            libc::waitpid(supervisor, std::ptr::null_mut(), 0);
-        }
-        return Err(io::Error::last_os_error()).context("Cannot configure supervisor pipe");
+        let error = io::Error::last_os_error();
+        let _ = stop_supervisor(supervisor);
+        return Err(error).context("Cannot configure supervisor pipe");
     }
     let deadline = Instant::now() + timeout + Duration::from_secs(10);
     let mut bytes = Vec::new();
@@ -183,18 +182,52 @@ fn run_with_control(
             std::thread::sleep(Duration::from_millis(2));
         }
     })();
-    if result.is_err() {
-        unsafe {
-            libc::kill(supervisor, libc::SIGTERM);
-        }
-    }
-    // A complete frame/EOF means its writer has exited. On an abnormal pipe
-    // failure do not block the worker forever; parent death also signals it.
-    let flags = if result.is_ok() { 0 } else { libc::WNOHANG };
-    unsafe {
-        libc::waitpid(supervisor, std::ptr::null_mut(), flags);
+    if result.is_ok() {
+        waitpid_retry(supervisor, 0).context("Cannot reap request supervisor")?;
+    } else {
+        stop_supervisor(supervisor).context("Cannot stop request supervisor")?;
     }
     result
+}
+
+fn waitpid_retry(pid: libc::pid_t, flags: libc::c_int) -> io::Result<libc::pid_t> {
+    loop {
+        let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), flags) };
+        if result >= 0 {
+            return Ok(result);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn stop_supervisor(pid: libc::pid_t) -> io::Result<()> {
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match waitpid_retry(pid, libc::WNOHANG) {
+            Ok(reaped) if reaped == pid => return Ok(()),
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return Ok(()),
+            Err(error) => return Err(error),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    match waitpid_retry(pid, 0) {
+        Ok(_) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn run_core(
@@ -203,6 +236,7 @@ fn run_core(
     may_modify: bool,
     keep_services: bool,
     watch_control: bool,
+    main_pid: libc::pid_t,
     execute: impl FnOnce(&std::path::Path) -> ModuleResult,
 ) -> Result<Supervised> {
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
@@ -225,6 +259,9 @@ fn run_core(
         builder.tempdir()?
     };
     let (staging_parent, staging_child) = UnixDatagram::pair()?;
+    staging_parent
+        .set_nonblocking(true)
+        .context("Cannot configure staging channel")?;
     let mut staging = crate::staging::Registry::new();
     let parent = unsafe { libc::getpid() };
     let mut descriptors = [0; 2];
@@ -302,7 +339,7 @@ fn run_core(
     let mut bytes = Vec::new();
     let result = (|| -> Result<Supervised> {
         loop {
-            if INTERRUPTED.load(Ordering::Relaxed) || unsafe { libc::getppid() } == 1 {
+            if INTERRUPTED.load(Ordering::Relaxed) || unsafe { libc::getppid() } != main_pid {
                 return Ok(cancelled(
                     may_modify,
                     "Worker cancelled by signal or parent exit",
@@ -385,10 +422,8 @@ fn run_core(
     if retain {
         // Only normal completed OS operations may transfer daemon ownership.
         // Cancelled/unconfirmed operations still terminate their entire tree.
-        unsafe {
-            libc::waitpid(child, std::ptr::null_mut(), 0);
-            while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
-        }
+        waitpid_retry(child, 0).context("Cannot reap completed worker")?;
+        while waitpid_retry(-1, libc::WNOHANG).is_ok_and(|pid| pid > 0) {}
     } else {
         terminate_tree(child)?;
     }

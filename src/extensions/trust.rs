@@ -6,6 +6,7 @@ use std::os::fd::AsRawFd;
 type Records = BTreeMap<String, BTreeMap<String, String>>;
 pub(crate) struct Trust {
     _lock: Option<File>,
+    _directory: Option<File>,
     pub records: Records,
     path: Option<PathBuf>,
 }
@@ -22,6 +23,7 @@ impl Trust {
         if default.as_ref().and_then(|path| path.canonicalize().ok()) != root.canonicalize().ok() {
             return Ok(Self {
                 _lock: None,
+                _directory: None,
                 records: BTreeMap::new(),
                 path: None,
             });
@@ -32,6 +34,7 @@ impl Trust {
         let Some(directory) = directory() else {
             return Ok(Self {
                 _lock: None,
+                _directory: None,
                 records: BTreeMap::new(),
                 path: None,
             });
@@ -40,25 +43,21 @@ impl Trust {
         if !write && !path.exists() {
             return Ok(Self {
                 _lock: None,
+                _directory: None,
                 records: BTreeMap::new(),
                 path: Some(path),
             });
         }
         if write {
             rustsible_protocol::change::ensure_mutation_allowed()?;
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&directory)?;
         }
-        let metadata = fs::symlink_metadata(&directory)?;
-        if !metadata.is_dir()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o022 != 0
-        {
+        let pinned = open_directory(&directory, write)?;
+        let metadata = pinned.metadata()?;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
             bail!("Unsafe native trust directory");
         }
+        let directory = PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()));
+        let path = directory.join("native-trust.json");
         let lock = OpenOptions::new()
             .read(true)
             .write(write)
@@ -83,20 +82,29 @@ impl Trust {
         {
             return Err(std::io::Error::last_os_error().into());
         }
-        let records = if path.exists() {
-            let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.is_file()
-                || metadata.uid() != unsafe { libc::geteuid() }
-                || metadata.mode() & 0o022 != 0
-            {
-                bail!("Unsafe native authorization ledger");
+        let records = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => {
+                let metadata = file.metadata()?;
+                if !metadata.is_file()
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.mode() & 0o022 != 0
+                    || metadata.nlink() != 1
+                {
+                    bail!("Unsafe native authorization ledger");
+                }
+                serde_json::from_slice(&read_limited(file, 1024 * 1024)?)
+                    .context("Invalid native authorization ledger")?
             }
-            read_json(&path)?
-        } else {
-            BTreeMap::new()
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error.into()),
         };
         Ok(Self {
             _lock: Some(lock),
+            _directory: Some(pinned),
             records,
             path: Some(path),
         })

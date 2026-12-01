@@ -1,0 +1,324 @@
+{
+  "run": {
+    "date_utc": "2026-12-01T10:29:36Z",
+    "ansible": "ansible-playbook [core 2.21.0]",
+    "ansible_python": "3.14.4",
+    "rustsible": {
+      "arch": "x86_64",
+      "build_id": "428210ec85539fbca309d3b9cd5787e0f6de5895",
+      "os": "linux",
+      "protocol_version": 7,
+      "version": "0.1.0"
+    },
+    "controller_sha256": "5d90e4afec4e16e6a17d77dcd3cb19c536ab946a5b4211c77cbd99c16d0426af",
+    "source_base": "428210ec85539fbca309d3b9cd5787e0f6de5895",
+    "source_dirty": true,
+    "source_diff_sha256": "f69a0a8583f75f40968fd6ed5be0b1ee631b159a27436b2ed2d0acc226d6d096",
+    "nodes": 3,
+    "forks": 3,
+    "trials": 4,
+    "payload_bytes": 4194304,
+    "payload_sha1": "098d0d9040f49dcba4b2d20b89097f26e35ad939",
+    "workers": [
+      {
+        "arch": "x86_64",
+        "file": "rustsible-worker-linux-x86_64",
+        "sha256": "f8ea2002c9b154f37cc67d46780f385f6184cd606cbb41c24561dbb5b652bfd3"
+      }
+    ],
+    "ansible_pipelining": true,
+    "ansible_transfer_method": "piped",
+    "fresh_connections_per_invocation": true
+  },
+  "host": {
+    "os": "Ubuntu 26.04.1 LTS",
+    "kernel": "7.0.0-44-generic",
+    "arch": "x86_64",
+    "cpu": "Intel Xeon E5-2699 v3 @ 2.30GHz",
+    "sockets": 1,
+    "cores_per_socket": 18,
+    "threads_per_core": 2,
+    "logical_cpus": 36,
+    "memory_kib": 31687264,
+    "filesystem": "ext4",
+    "cpu_pinning": false
+  },
+  "virtual_machines": {
+    "count": 3,
+    "hypervisor": "Firecracker 1.17.0",
+    "manager": "Flintyard 0.1.0-dev.3",
+    "arch": "x86_64",
+    "vcpu_per_vm": 1,
+    "memory_mib_per_vm": 768,
+    "guest_memory_kib": 733272,
+    "os": "Debian GNU/Linux 13",
+    "kernel": "6.12.115+deb13.1-cloud-amd64",
+    "python": "3.13.5, used by Ansible only",
+    "image": "sha256:a2474a958f1bed9e939b78e2f54001cb52d7936fb2ef89e8adb924a7a7d37a24",
+    "network": "local host-to-VM network, no NAT"
+  },
+  "software": {
+    "rustc": "1.100.0",
+    "openssh": "10.2p1",
+    "controller_profile": "release",
+    "worker_target": "x86_64-unknown-linux-musl",
+    "worker_bytes": 6635808,
+    "ansible_core": "2.21.0",
+    "ansible_controller_python": "3.14.4"
+  },
+  "method": {
+    "forks": 3,
+    "measured_trials": 4,
+    "warmups_per_tool": 1,
+    "order": "alternating by trial",
+    "timer": "/usr/bin/time elapsed wall clock, seconds, 0.01 s resolution",
+    "connection": "fresh SSH connections and new processes per timed invocation; connections reused within a play",
+    "cache": "warmed, uncontrolled system caches",
+    "includes": [
+      "controller startup",
+      "SSH setup",
+      "Rustsible worker upload and teardown",
+      "all play tasks"
+    ],
+    "excludes": [
+      "VM boot",
+      "tool installation and build",
+      "payload generation",
+      "post-run comparison",
+      "remote setup and cleanup"
+    ],
+    "validation": "On each node, apply changed=5 and repeat changed=0; file bytes and directory/file modes match between tools in every trial"
+  },
+  "workload_sha256": {
+    "cold.yml": "80d549f53e17b5d610123180ae76ee029e4923b8985944d9833337bcbf807bca",
+    "mixed.yml": "77ad4341228331f7173729623614a4e1820efd20b3a828e0772cb17d7f65efc0",
+    "config.j2": "62e8e0a8a35fdb74f6eb7f87b1900ea3286d1cac52f7f268e3e15f4172de3eae",
+    "run.sh": "b016c0e7ecfe462a7c6534af3780da903216855a9a2bf2d7113f44ff07340823"
+  },
+  "samples": [
+    {
+      "tool": "ansible",
+      "phase": "cold",
+      "trial": 1,
+      "seconds": 1.45
+    },
+    {
+      "tool": "ansible",
+      "phase": "apply",
+      "trial": 1,
+      "seconds": 7.60
+    },
+    {
+      "tool": "ansible",
+      "phase": "idempotent",
+      "trial": 1,
+      "seconds": 7.15
+    },
+    {
+      "tool": "rustsible",
+      "phase": "cold",
+      "trial": 1,
+      "seconds": 0.46
+    },
+    {
+      "tool": "rustsible",
+      "phase": "apply",
+      "trial": 1,
+      "seconds": 0.95
+    },
+    {
+      "tool": "rustsible",
+      "phase": "idempotent",
+      "trial": 1,
+      "seconds": 1.10
+    },
+    {
+      "tool": "rustsible",
+      "phase": "cold",
+      "trial": 2,
+      "seconds": 0.51
+    },
+    {
+      "tool": "rustsible",
+      "phase": "apply",
+      "trial": 2,
+      "seconds": 1.01
+    },
+    {
+      "tool": "rustsible",
+      "phase": "idempotent",
+      "trial": 2,
+      "seconds": 1.04
+    },
+    {
+      "tool": "ansible",
+      "phase": "cold",
+      "trial": 2,
+      "seconds": 1.43
+    },
+    {
+      "tool": "ansible",
+      "phase": "apply",
+      "trial": 2,
+      "seconds": 7.34
+    },
+    {
+      "tool": "ansible",
+      "phase": "idempotent",
+      "trial": 2,
+      "seconds": 7.14
+    },
+    {
+      "tool": "ansible",
+      "phase": "cold",
+      "trial": 3,
+      "seconds": 1.40
+    },
+    {
+      "tool": "ansible",
+      "phase": "apply",
+      "trial": 3,
+      "seconds": 7.83
+    },
+    {
+      "tool": "ansible",
+      "phase": "idempotent",
+      "trial": 3,
+      "seconds": 7.24
+    },
+    {
+      "tool": "rustsible",
+      "phase": "cold",
+      "trial": 3,
+      "seconds": 0.52
+    },
+    {
+      "tool": "rustsible",
+      "phase": "apply",
+      "trial": 3,
+      "seconds": 0.96
+    },
+    {
+      "tool": "rustsible",
+      "phase": "idempotent",
+      "trial": 3,
+      "seconds": 1.05
+    },
+    {
+      "tool": "rustsible",
+      "phase": "cold",
+      "trial": 4,
+      "seconds": 0.48
+    },
+    {
+      "tool": "rustsible",
+      "phase": "apply",
+      "trial": 4,
+      "seconds": 0.98
+    },
+    {
+      "tool": "rustsible",
+      "phase": "idempotent",
+      "trial": 4,
+      "seconds": 1.08
+    },
+    {
+      "tool": "ansible",
+      "phase": "cold",
+      "trial": 4,
+      "seconds": 1.31
+    },
+    {
+      "tool": "ansible",
+      "phase": "apply",
+      "trial": 4,
+      "seconds": 7.56
+    },
+    {
+      "tool": "ansible",
+      "phase": "idempotent",
+      "trial": 4,
+      "seconds": 7.42
+    }
+  ],
+  "summary": [
+    {
+      "phase": "apply",
+      "tool": "ansible",
+      "samples": [
+        7.60,
+        7.34,
+        7.83,
+        7.56
+      ],
+      "median": 7.58,
+      "minimum": 7.34,
+      "maximum": 7.83
+    },
+    {
+      "phase": "apply",
+      "tool": "rustsible",
+      "samples": [
+        0.95,
+        1.01,
+        0.96,
+        0.98
+      ],
+      "median": 0.97,
+      "minimum": 0.95,
+      "maximum": 1.01
+    },
+    {
+      "phase": "cold",
+      "tool": "ansible",
+      "samples": [
+        1.45,
+        1.43,
+        1.40,
+        1.31
+      ],
+      "median": 1.415,
+      "minimum": 1.31,
+      "maximum": 1.45
+    },
+    {
+      "phase": "cold",
+      "tool": "rustsible",
+      "samples": [
+        0.46,
+        0.51,
+        0.52,
+        0.48
+      ],
+      "median": 0.495,
+      "minimum": 0.46,
+      "maximum": 0.52
+    },
+    {
+      "phase": "idempotent",
+      "tool": "ansible",
+      "samples": [
+        7.15,
+        7.14,
+        7.24,
+        7.42
+      ],
+      "median": 7.195,
+      "minimum": 7.14,
+      "maximum": 7.42
+    },
+    {
+      "phase": "idempotent",
+      "tool": "rustsible",
+      "samples": [
+        1.10,
+        1.04,
+        1.05,
+        1.08
+      ],
+      "median": 1.065,
+      "minimum": 1.04,
+      "maximum": 1.10
+    }
+  ]
+}

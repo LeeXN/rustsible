@@ -95,72 +95,73 @@ impl Vault {
                 }])?)
             };
             let _active = active.enter();
-
-            let output = args
-                .try_get_one::<PathBuf>("output")
-                .ok()
-                .flatten()
-                .map(PathBuf::as_path);
-            let id = args
-                .try_get_one::<String>("encrypt-vault-id")
-                .ok()
-                .flatten()
-                .map(String::as_str);
-            match operation {
-                "encrypt" => {
-                    let encrypted = active.encrypt(&input.bytes, id)?;
-                    input.write(path, output, &encrypted)?;
-                }
-                "decrypt" | "view" => {
-                    let plaintext = active.decrypt(&input.bytes)?;
-                    input.write(
-                        path,
-                        if operation == "view" {
-                            Some(Path::new("-"))
-                        } else {
-                            output
-                        },
-                        &plaintext,
-                    )?;
-                }
-                "rekey" => {
-                    let plaintext = active.decrypt(&input.bytes)?;
-                    let old_id = std::str::from_utf8(&input.bytes)
-                        .ok()
-                        .and_then(|text| text.lines().next())
-                        .and_then(|header| header.trim_end_matches('\r').split(';').nth(3))
-                        .map(str::to_owned);
-                    let mut secrets = Vec::new();
-                    if let Some(paths) = args.get_many::<PathBuf>("new-vault-password-file") {
-                        for path in paths {
+            active.protect((|| {
+                let output = args
+                    .try_get_one::<PathBuf>("output")
+                    .ok()
+                    .flatten()
+                    .map(PathBuf::as_path);
+                let id = args
+                    .try_get_one::<String>("encrypt-vault-id")
+                    .ok()
+                    .flatten()
+                    .map(String::as_str);
+                match operation {
+                    "encrypt" => {
+                        let encrypted = active.encrypt(&input.bytes, id)?;
+                        input.write(path, output, &encrypted)?;
+                    }
+                    "decrypt" | "view" => {
+                        let plaintext = active.decrypt(&input.bytes)?;
+                        input.write(
+                            path,
+                            if operation == "view" {
+                                Some(Path::new("-"))
+                            } else {
+                                output
+                            },
+                            &plaintext,
+                        )?;
+                    }
+                    "rekey" => {
+                        let plaintext = active.decrypt(&input.bytes)?;
+                        let old_id = std::str::from_utf8(&input.bytes)
+                            .ok()
+                            .and_then(|text| text.lines().next())
+                            .and_then(|header| header.trim_end_matches('\r').split(';').nth(3))
+                            .map(str::to_owned);
+                        let mut secrets = Vec::new();
+                        if let Some(paths) = args.get_many::<PathBuf>("new-vault-password-file") {
+                            for path in paths {
+                                secrets.push(Secret {
+                                    id: old_id.clone(),
+                                    password: password(Some(path), old_id.as_deref())?,
+                                });
+                            }
+                        }
+                        if let Some(specs) = args.get_many::<String>("new-vault-id") {
+                            for spec in specs {
+                                let (id, path) = source(spec)?;
+                                secrets.push(Secret {
+                                    id: id.clone(),
+                                    password: password(path.as_deref(), id.as_deref())?,
+                                });
+                            }
+                        }
+                        if secrets.is_empty() {
                             secrets.push(Secret {
                                 id: old_id.clone(),
-                                password: password(Some(path), old_id.as_deref())?,
+                                password: password(None, old_id.as_deref())?,
                             });
                         }
+                        let new = Self::from_secrets(secrets)?;
+                        let encrypted = new.encrypt(&plaintext, id)?;
+                        input.write(path, output, &encrypted)?;
                     }
-                    if let Some(specs) = args.get_many::<String>("new-vault-id") {
-                        for spec in specs {
-                            let (id, path) = source(spec)?;
-                            secrets.push(Secret {
-                                id: id.clone(),
-                                password: password(path.as_deref(), id.as_deref())?,
-                            });
-                        }
-                    }
-                    if secrets.is_empty() {
-                        secrets.push(Secret {
-                            id: old_id.clone(),
-                            password: password(None, old_id.as_deref())?,
-                        });
-                    }
-                    let new = Self::from_secrets(secrets)?;
-                    let encrypted = new.encrypt(&plaintext, id)?;
-                    input.write(path, output, &encrypted)?;
+                    _ => bail!("Unsupported Vault operation"),
                 }
-                _ => bail!("Unsupported Vault operation"),
-            }
-            Ok(())
+                Ok(())
+            })())
         })())
     }
 }

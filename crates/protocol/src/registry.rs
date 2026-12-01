@@ -1,5 +1,16 @@
 use anyhow::{bail, Context, Result};
 use serde_yaml::Value;
+fn contains_nul(value: &Value) -> bool {
+    match value {
+        Value::String(value) => value.contains('\0'),
+        Value::Sequence(values) => values.iter().any(contains_nul),
+        Value::Mapping(values) => values
+            .iter()
+            .any(|(key, value)| contains_nul(key) || contains_nul(value)),
+        Value::Tagged(value) => contains_nul(&value.value),
+        _ => false,
+    }
+}
 pub const SETUP_SUBSETS: &[&str] = &[
     "all",
     "min",
@@ -396,9 +407,12 @@ impl Builtin {
                             .is_some_and(|values| values.iter().all(Value::is_string))
                 }
                 "name" if self == Self::Package => {
-                    value.is_string()
+                    value.as_str().is_some_and(|name| !name.is_empty())
                         || value.as_sequence().is_some_and(|values| {
-                            !values.is_empty() && values.iter().all(Value::is_string)
+                            !values.is_empty()
+                                && values.iter().all(|value| {
+                                    value.as_str().is_some_and(|name| !name.is_empty())
+                                })
                         })
                 }
                 _ => value.is_string(),
@@ -407,7 +421,7 @@ impl Builtin {
                 bail!("Invalid type for {} parameter '{key}'", self.name());
             }
             let binary_content = key == "content" && matches!(self, Self::Copy | Self::Template);
-            if !binary_content && value.as_str().is_some_and(|value| value.contains('\0')) {
+            if !binary_content && contains_nul(value) {
                 bail!("Module parameter '{key}' cannot contain NUL bytes");
             }
         }
@@ -545,7 +559,7 @@ impl Builtin {
                 } else {
                     "dest"
                 })?;
-                if string("state") == Some("link") {
+                if string("state").is_some_and(|state| state.eq_ignore_ascii_case("link")) {
                     required("src")?;
                 }
             }
@@ -653,13 +667,17 @@ impl Builtin {
             if let Some(pattern) = string("regexp") {
                 regex::Regex::new(pattern)?;
             }
-            if string("state") == Some("absent")
+            if string("state").is_some_and(|state| state.eq_ignore_ascii_case("absent"))
                 && args.get("line").is_none()
                 && args.get("regexp").is_none()
             {
                 bail!("lineinfile state=absent requires line or regexp");
             }
-            if string("state").unwrap_or("present") == "present" && args.get("line").is_none() {
+            if string("state")
+                .unwrap_or("present")
+                .eq_ignore_ascii_case("present")
+                && args.get("line").is_none()
+            {
                 bail!("lineinfile state=present requires line");
             }
         }

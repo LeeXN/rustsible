@@ -20,6 +20,8 @@ Supported semantics are compared with pinned ansible-core 2.21.0, not the entire
 
 Global --check cannot be disabled by check_mode:false. Temporary worker staging is allowed; business mutation and background launch are not. Task conditions require booleans; ordinary data is not compiled again. role argument_specs, task collections, vars_prompt, module_defaults, file.recurse, recursive copy, remote_src copy and unregistered filters such as regex_replace are unsupported. uri/wait_for skip check; command requires a prediction guard. Syntax/list operations are controller-only and dynamic content is selected at runtime.
 
+`uri.ca_path` is the complete CA trust bundle: include every CA needed by that request, including system CAs previously relied on. HTTPS redirects to HTTP are rejected. Scheme changes that keep the same host and port are also rejected to prevent credentials being forwarded across origins. Native collection installation and execution require safe directory ownership and permissions on every ancestor and reject symlinked ancestors; move existing stores to a private directory if needed. Controller, worker and native extensions must use matching protocol versions.
+
 <a id="limits"></a>
 
 ## Operational limits

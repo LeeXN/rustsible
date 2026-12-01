@@ -52,6 +52,7 @@
 - [贡献变更](development/contributing.md)
 - [编译期 Rust 接口](development/embedding.md)
 - [编写原生扩展](development/native-extensions.md)
+- [Flintyard 性能基准](development/performance.md)
 - [构建与验证离线包](development/releasing.md)
 - [测试与验收](development/testing.md)
 - [交付与验收记录](development/validation-status.md)

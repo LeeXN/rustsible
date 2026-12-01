@@ -1,0 +1,17 @@
+{
+  "api_version": "flintyard/v1alpha1",
+  "kind": "Environment",
+  "name": "rustsible-bench",
+  "architecture": "x86_64",
+  "network": { "cidr": "auto", "nat": false, "dns": [] },
+  "nodes": [
+    { "name": "node-1", "image": "REPLACE_WITH_IMPORTED_IMAGE_ID", "vcpu_count": 1, "memory_mib": 768 },
+    { "name": "node-2", "image": "REPLACE_WITH_IMPORTED_IMAGE_ID", "vcpu_count": 1, "memory_mib": 768 },
+    { "name": "node-3", "image": "REPLACE_WITH_IMPORTED_IMAGE_ID", "vcpu_count": 1, "memory_mib": 768 }
+  ],
+  "access": {
+    "public_key": "id_ed25519.pub",
+    "probe": { "type": "ssh_banner", "port": 22 }
+  },
+  "port_forwards": []
+}

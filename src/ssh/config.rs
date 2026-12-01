@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use serde_yaml::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::inventory::Host;
 
@@ -15,6 +16,21 @@ pub struct ConnectionConfig {
     pub(crate) use_become: bool,
     pub(crate) become_user: String,
     variables: HashMap<String, Value>,
+}
+
+impl Drop for ConnectionConfig {
+    fn drop(&mut self) {
+        for (name, value) in &mut self.variables {
+            if matches!(
+                crate::inventory::host::canonical_variable_name(name),
+                "ansible_password" | "ansible_become_password"
+            ) {
+                if let Value::String(secret) = value {
+                    secret.zeroize();
+                }
+            }
+        }
+    }
 }
 
 impl ConnectionConfig {
@@ -132,14 +148,14 @@ impl ConnectionConfig {
             .iter()
             .filter(|(name, _)| is_connection_variable(name))
             .collect();
-        let bytes = serde_json::to_vec(&(
+        let bytes = Zeroizing::new(serde_json::to_vec(&(
             &self.name,
             &self.hostname,
             self.port,
             self.use_become,
             &self.become_user,
             variables,
-        ))?;
+        ))?);
         rustsible_protocol::sha256(&mut bytes.as_slice())
     }
 

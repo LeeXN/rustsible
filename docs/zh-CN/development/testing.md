@@ -28,6 +28,14 @@ bash tests/managers/run.sh CONTROLLER WORKERS dnf
 bash tests/managers/upstart.sh CONTROLLER WORKERS HTTP_FIXTURE
 ```
 
+可选的 Firecracker/SSH 回归使用包含 `node1`、`node2` 的一次性 inventory，以及匹配架构的 worker 包；inventory 需配置 SSH 凭据和主机密钥。测试会在 `/tmp` 下创建并删除测试数据。使用无法运行 Python 的目标机，可验证不依赖 Python 的执行路径：
+
+```bash
+RUSTSIBLE_VM_INVENTORY=/path/to/inventory \
+RUSTSIBLE_VM_WORKER_DIR=/path/to/workers \
+  cargo test --locked --test firecracker_regression
+```
+
 <a id="reference"></a>
 
 ## 对照与证据

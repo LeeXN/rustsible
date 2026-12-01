@@ -241,6 +241,7 @@ pub fn execute(args: &Value, check: bool) -> Result<ModuleResult> {
         refresh(manager)?;
     }
     let mut needed = Vec::new();
+    let mut missing_latest = Vec::new();
     for (name, current) in names.iter().zip(&before) {
         let change = match state.as_str() {
             "absent" => current.is_some(),
@@ -258,15 +259,23 @@ pub fn execute(args: &Value, check: bool) -> Result<ModuleResult> {
             _ => bail!("Invalid package state"),
         };
         if change {
-            needed.push(if state == "absent" {
+            let name = if state == "absent" {
                 base(manager, name).to_owned()
             } else {
                 name.clone()
-            });
+            };
+            if matches!(manager, Manager::Dnf | Manager::Yum)
+                && state == "latest"
+                && current.is_none()
+            {
+                missing_latest.push(name);
+            } else {
+                needed.push(name);
+            }
         }
     }
-    let changed = update || !needed.is_empty();
-    if !check && !needed.is_empty() {
+    let changed = update || !needed.is_empty() || !missing_latest.is_empty();
+    if !check && (!needed.is_empty() || !missing_latest.is_empty()) {
         let prefix: &[&str] = match (manager, state.as_str()) {
             (Manager::Apt, "absent") => &["-y", "-q", "remove", "--"],
             (Manager::Apt, _) => &["-y", "-q", "install", "--"],
@@ -281,30 +290,39 @@ pub fn execute(args: &Value, check: bool) -> Result<ModuleResult> {
             (Manager::Apk, "latest") => &["add", "--upgrade", "--"],
             (Manager::Apk, _) => &["add", "--"],
         };
-        let mut argv = prefix
-            .iter()
-            .map(|argument| argument.to_string())
-            .collect::<Vec<_>>();
-        argv.extend(needed);
-        let response = tools::run(manager.program(), &argv, None, true)?;
-        if response.failed {
-            let after = names
-                .iter()
-                .map(|name| installed(manager, name))
-                .collect::<Result<Vec<_>>>();
-            if after.as_ref().is_ok_and(|after| after != &before) {
-                change::record_change();
-            }
-            let mut response = response;
-            if after.is_err() {
-                response.uncertain = true;
-            }
-            return Err(tools::failed(
-                response,
-                "Package transaction; partial changes may remain",
-            ));
+        let mut transactions = Vec::new();
+        if !missing_latest.is_empty() {
+            transactions.push((&["-y", "install", "--"][..], missing_latest));
         }
-        change::record_change();
+        if !needed.is_empty() {
+            transactions.push((prefix, needed));
+        }
+        for (prefix, packages) in transactions {
+            let mut argv = prefix
+                .iter()
+                .map(|argument| argument.to_string())
+                .collect::<Vec<_>>();
+            argv.extend(packages);
+            let response = tools::run(manager.program(), &argv, None, true)?;
+            if response.failed {
+                let after = names
+                    .iter()
+                    .map(|name| installed(manager, name))
+                    .collect::<Result<Vec<_>>>();
+                if after.as_ref().is_ok_and(|after| after != &before) {
+                    change::record_change();
+                }
+                let mut response = response;
+                if after.is_err() {
+                    response.uncertain = true;
+                }
+                return Err(tools::failed(
+                    response,
+                    "Package transaction; partial changes may remain",
+                ));
+            }
+            change::record_change();
+        }
         let after = names
             .iter()
             .map(|name| installed(manager, name))

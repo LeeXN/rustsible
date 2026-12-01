@@ -20,6 +20,8 @@
 
 全局 --check 不能被 check_mode:false 取消；允许临时 worker 暂存，不允许业务修改或后台启动。条件必须为布尔值，普通数据不再编译。角色 argument_specs、任务级 collections、vars_prompt、module_defaults、file.recurse、递归 copy、copy.remote_src、regex_replace 等未注册过滤器不支持。uri/wait_for 在 check 下跳过，command 需保护条件才预测。语法/列表操作只在控制端进行，动态内容在运行时选中。
 
+`uri.ca_path` 指定完整的 CA 信任包：请将该请求需要的所有 CA 放入该文件，包括以前依赖的系统 CA。HTTPS 重定向到 HTTP 会被拒绝；主机和端口不变而协议改变的重定向也会被拒绝，避免凭据跨源转发。原生集合安装及执行要求每级上级目录的所有权和权限安全，并拒绝符号链接上级目录；如有需要，请将已有集合目录迁至私有目录。控制端、worker 和原生扩展须使用匹配的协议版本。
+
 <a id="limits"></a>
 
 ## 运行边界

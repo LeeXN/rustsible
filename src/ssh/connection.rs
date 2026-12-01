@@ -359,17 +359,12 @@ fn terminate_local_process(child: &mut Child) -> Result<()> {
 
 #[cfg(unix)]
 fn terminate_local_process_group(process_id: u32) {
-    let process_group = format!("-{process_id}");
-    let group_kill = Command::new("kill")
-        .args(["-KILL", "--", &process_group])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
-    // The group may already be empty. This cleanup is best effort; callers
-    // separately terminate and reap the direct child when it is still alive.
-    let _ = group_kill;
+    // The isolated process group may already have exited.
+    if let Ok(pid) = libc::pid_t::try_from(process_id) {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -472,7 +467,7 @@ fn read_bounded_local_output<R: Read>(
 
 fn write_local_input_nonblocking<W: Write>(
     mut writer: W,
-    input: Vec<u8>,
+    input: zeroize::Zeroizing<Vec<u8>>,
     completed: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
 ) -> io::Result<()> {
@@ -511,6 +506,52 @@ fn write_local_input_nonblocking<W: Write>(
                 completed.store(true, Ordering::Release);
                 return Err(error);
             }
+        }
+    }
+}
+
+struct LocalChildGuard {
+    child: Child,
+    reaped: bool,
+}
+impl std::ops::Deref for LocalChildGuard {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+impl std::ops::DerefMut for LocalChildGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+impl Drop for LocalChildGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = terminate_local_process(&mut self.child);
+        }
+    }
+}
+
+struct LocalIoGuard {
+    input_cancelled: Arc<AtomicBool>,
+    output_cancelled: Arc<AtomicBool>,
+    writer: Option<std::thread::JoinHandle<io::Result<()>>>,
+    stdout: Option<std::thread::JoinHandle<io::Result<Vec<u8>>>>,
+    stderr: Option<std::thread::JoinHandle<io::Result<Vec<u8>>>>,
+}
+impl Drop for LocalIoGuard {
+    fn drop(&mut self) {
+        self.input_cancelled.store(true, Ordering::Release);
+        self.output_cancelled.store(true, Ordering::Release);
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+        if let Some(stdout) = self.stdout.take() {
+            let _ = stdout.join();
+        }
+        if let Some(stderr) = self.stderr.take() {
+            let _ = stderr.join();
         }
     }
 }
@@ -575,7 +616,7 @@ impl Connection {
                 let factory = registry
                     .components()
                     .connections
-                    .get(name.as_ref())
+                    .get(name.trim().to_ascii_lowercase().as_str())
                     .context("Missing compiled connection factory")?;
                 factory(config)
             }
@@ -584,11 +625,14 @@ impl Connection {
         }
     }
 
-    pub(crate) fn start_worker(&self, command: &str) -> Result<crate::worker::transport::Session> {
+    pub(crate) fn start_worker(self, command: &str) -> Result<crate::worker::transport::Session> {
         match self {
             Self::Compiled(connection) => connection.start_worker(command),
             Self::Local(_) => crate::worker::transport::Session::local(command),
             Self::Ssh(client) => {
+                // Moving the connection into the worker lease gives that lease
+                // exclusive ownership of libssh2's session-wide blocking mode.
+                // No other command can restore blocking mode while it is live.
                 client.session.set_blocking(false);
                 let deadline = Instant::now() + client.command_timeout;
                 let mut channel = loop {
@@ -687,7 +731,10 @@ impl LocalConnection {
         let deadline = Instant::now()
             .checked_add(self.command_timeout)
             .context("Local command timeout is too large")?;
-        let mut child = spawn_local_shell(command).context("Failed to start local command")?;
+        let mut child = LocalChildGuard {
+            child: spawn_local_shell(command).context("Failed to start local command")?,
+            reaped: false,
+        };
         *started = true;
 
         // Drain both output pipes while stdin is being written. Writing stdin
@@ -698,11 +745,31 @@ impl LocalConnection {
             .take()
             .context("Local command stdin is unavailable")?;
         set_pipe_nonblocking(&stdin).context("Failed to configure local stdin pipe")?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("Local command stdout is unavailable")?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .context("Local command stderr is unavailable")?;
+        set_pipe_nonblocking(&stdout).context("Failed to configure local stdout pipe")?;
+        set_pipe_nonblocking(&stderr).context("Failed to configure local stderr pipe")?;
         let input_completed = Arc::new(AtomicBool::new(input.is_none()));
         let input_cancelled = Arc::new(AtomicBool::new(false));
-        let mut stdin_writer = match input {
+        let combined_size = Arc::new(AtomicUsize::new(0));
+        let output_exceeded = Arc::new(AtomicBool::new(false));
+        let output_cancelled = Arc::new(AtomicBool::new(false));
+        let mut threads = LocalIoGuard {
+            input_cancelled: input_cancelled.clone(),
+            output_cancelled: output_cancelled.clone(),
+            writer: None,
+            stdout: None,
+            stderr: None,
+        };
+        threads.writer = match input {
             Some(input) => {
-                let input = input.to_vec();
+                let input = zeroize::Zeroizing::new(input.to_vec());
                 let writer_completed = Arc::clone(&input_completed);
                 let writer_cancelled = Arc::clone(&input_cancelled);
                 Some(std::thread::spawn(move || {
@@ -714,26 +781,12 @@ impl LocalConnection {
                 None
             }
         };
-
-        let mut stdout = child
-            .stdout
-            .take()
-            .context("Local command stdout is unavailable")?;
-        let mut stderr = child
-            .stderr
-            .take()
-            .context("Local command stderr is unavailable")?;
-        set_pipe_nonblocking(&stdout).context("Failed to configure local stdout pipe")?;
-        set_pipe_nonblocking(&stderr).context("Failed to configure local stderr pipe")?;
-        let combined_size = Arc::new(AtomicUsize::new(0));
-        let output_exceeded = Arc::new(AtomicBool::new(false));
-        let output_cancelled = Arc::new(AtomicBool::new(false));
         let stdout_size = Arc::clone(&combined_size);
         let stdout_exceeded = Arc::clone(&output_exceeded);
         let stdout_cancelled = Arc::clone(&output_cancelled);
         let stdout_completed = Arc::new(AtomicBool::new(false));
         let stdout_completed_reader = Arc::clone(&stdout_completed);
-        let stdout_reader = std::thread::spawn(move || {
+        threads.stdout = Some(std::thread::spawn(move || {
             read_bounded_local_output(
                 &mut stdout,
                 stdout_size,
@@ -741,13 +794,13 @@ impl LocalConnection {
                 stdout_completed_reader,
                 stdout_cancelled,
             )
-        });
+        }));
         let stderr_size = Arc::clone(&combined_size);
         let stderr_exceeded = Arc::clone(&output_exceeded);
         let stderr_cancelled = Arc::clone(&output_cancelled);
         let stderr_completed = Arc::new(AtomicBool::new(false));
         let stderr_completed_reader = Arc::clone(&stderr_completed);
-        let stderr_reader = std::thread::spawn(move || {
+        threads.stderr = Some(std::thread::spawn(move || {
             read_bounded_local_output(
                 &mut stderr,
                 stderr_size,
@@ -755,18 +808,14 @@ impl LocalConnection {
                 stderr_completed_reader,
                 stderr_cancelled,
             )
-        });
+        }));
 
         let status = loop {
             if output_exceeded.load(Ordering::Acquire) {
                 output_cancelled.store(true, Ordering::Release);
                 input_cancelled.store(true, Ordering::Release);
                 terminate_local_process(&mut child)?;
-                if let Some(writer) = stdin_writer.take() {
-                    let _ = writer.join();
-                }
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                child.reaped = true;
                 bail!(
                     "Local command output exceeded the {} byte safety limit",
                     MAX_COMMAND_OUTPUT_BYTES
@@ -776,6 +825,7 @@ impl LocalConnection {
                 .try_wait()
                 .context("Failed to query local command status")?
             {
+                child.reaped = true;
                 // A shell may exit after launching a background descendant
                 // that inherited stdout/stderr. Kill the isolated process
                 // group before joining readers so EOF remains bounded by the
@@ -788,13 +838,7 @@ impl LocalConnection {
                 output_cancelled.store(true, Ordering::Release);
                 input_cancelled.store(true, Ordering::Release);
                 terminate_local_process(&mut child)?;
-                // The killed process closes its pipe handles; join readers so
-                // no detached thread survives this operation.
-                if let Some(writer) = stdin_writer.take() {
-                    let _ = writer.join();
-                }
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                child.reaped = true;
                 bail!("Local command timed out after {:?}", self.command_timeout);
             }
             std::thread::sleep(IO_POLL_INTERVAL);
@@ -812,21 +856,11 @@ impl LocalConnection {
             if Instant::now() >= deadline {
                 output_cancelled.store(true, Ordering::Release);
                 input_cancelled.store(true, Ordering::Release);
-                if let Some(writer) = stdin_writer.take() {
-                    let _ = writer.join();
-                }
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
                 bail!("Local command timed out after {:?}", self.command_timeout);
             }
             if output_exceeded.load(Ordering::Acquire) {
                 output_cancelled.store(true, Ordering::Release);
                 input_cancelled.store(true, Ordering::Release);
-                if let Some(writer) = stdin_writer.take() {
-                    let _ = writer.join();
-                }
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
                 bail!(
                     "Local command output exceeded the {} byte safety limit",
                     MAX_COMMAND_OUTPUT_BYTES
@@ -834,20 +868,36 @@ impl LocalConnection {
             }
             std::thread::sleep(IO_POLL_INTERVAL);
         }
-        if let Some(writer) = stdin_writer.take() {
+        let input_error = if let Some(writer) = threads.writer.take() {
             writer
                 .join()
                 .map_err(|_| anyhow!("Local stdin writer thread panicked"))?
-                .context("Failed to write local command input")?;
-        }
-        let stdout = stdout_reader
+                .err()
+        } else {
+            None
+        };
+        let stdout = threads
+            .stdout
+            .take()
+            .context("Missing local stdout reader")?
             .join()
             .map_err(|_| anyhow!("Local stdout reader thread panicked"))?
             .context("Failed to read local command stdout")?;
-        let stderr = stderr_reader
+        let stderr = threads
+            .stderr
+            .take()
+            .context("Missing local stderr reader")?
             .join()
             .map_err(|_| anyhow!("Local stderr reader thread panicked"))?
             .context("Failed to read local command stderr")?;
+        if let Some(error) = input_error {
+            // A failed command may deliberately close stdin before the upload
+            // finishes. Preserve its real exit status and diagnostic output.
+            // An incomplete successful upload remains an uncertain error.
+            if error.kind() != io::ErrorKind::BrokenPipe || status.success() {
+                return Err(error).context("Failed to write local command input");
+            }
+        }
         let combined_size = stdout
             .len()
             .checked_add(stderr.len())
@@ -985,13 +1035,15 @@ impl SshClient {
         let mut input_offset = 0;
         let mut input_flushed = false;
         let mut input_eof_sent = false;
+        let mut input_error = None;
+        let mut remote_closed = false;
 
         // Progress stdin, stdout, and stderr together. A remote program is
         // allowed to emit more than an SSH window before reading stdin, so
         // completing either direction first can deadlock the other one.
         while !input_eof_sent || !stdout_done || !stderr_done {
             let mut input_progress = false;
-            if input_offset < input.len() {
+            if !input_eof_sent && input_offset < input.len() {
                 match channel.write(&input[input_offset..]) {
                     Ok(0) => {}
                     Ok(written) => {
@@ -999,16 +1051,22 @@ impl SshClient {
                         input_progress = true;
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => return Err(error).context("Failed to write SSH command input"),
+                    Err(error) => {
+                        input_error = Some(error);
+                        input_eof_sent = true;
+                    }
                 }
-            } else if !input_flushed {
+            } else if !input_eof_sent && !input_flushed {
                 match channel.flush() {
                     Ok(()) => {
                         input_flushed = true;
                         input_progress = true;
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => return Err(error).context("Failed to flush SSH command input"),
+                    Err(error) => {
+                        input_error = Some(error);
+                        input_eof_sent = true;
+                    }
                 }
             } else if !input_eof_sent {
                 match channel.send_eof() {
@@ -1019,7 +1077,8 @@ impl SshClient {
                     Err(error) => {
                         let error: io::Error = error.into();
                         if error.kind() != io::ErrorKind::WouldBlock {
-                            return Err(error).context("Failed to close SSH command input");
+                            input_error = Some(error);
+                            input_eof_sent = true;
                         }
                     }
                 }
@@ -1038,6 +1097,24 @@ impl SshClient {
                 &mut combined_output_size,
             )?;
 
+            // EOF of stdout/stderr alone does not mean the peer stopped
+            // reading stdin. Only stop an incomplete upload when the whole
+            // SSH channel has closed, or when writing itself has failed.
+            if !input_eof_sent && !input_progress && stdout_done && stderr_done {
+                match channel.wait_close() {
+                    Ok(()) => {
+                        remote_closed = true;
+                        input_eof_sent = true;
+                    }
+                    Err(error) => {
+                        let error: io::Error = error.into();
+                        if error.kind() != io::ErrorKind::WouldBlock {
+                            return Err(error).context("Failed to wait for SSH command completion");
+                        }
+                    }
+                }
+            }
+
             if Instant::now() >= deadline {
                 bail!("SSH command timed out after {:?}", self.command_timeout);
             }
@@ -1048,24 +1125,35 @@ impl SshClient {
 
         // Keep wait_close non-blocking as well so a server that sends stream
         // EOF but never closes the channel cannot escape the deadline.
-        loop {
-            match channel.wait_close() {
-                Ok(()) => break,
-                Err(error) => {
-                    let error: io::Error = error.into();
-                    if error.kind() != io::ErrorKind::WouldBlock {
-                        return Err(error).context("Failed to wait for SSH command completion");
+        if !remote_closed {
+            loop {
+                match channel.wait_close() {
+                    Ok(()) => break,
+                    Err(error) => {
+                        let error: io::Error = error.into();
+                        if error.kind() != io::ErrorKind::WouldBlock {
+                            return Err(error).context("Failed to wait for SSH command completion");
+                        }
                     }
                 }
+                if Instant::now() >= deadline {
+                    bail!("SSH command timed out after {:?}", self.command_timeout);
+                }
+                std::thread::sleep(IO_POLL_INTERVAL);
             }
-            if Instant::now() >= deadline {
-                bail!("SSH command timed out after {:?}", self.command_timeout);
-            }
-            std::thread::sleep(IO_POLL_INTERVAL);
         }
         let exit_status = channel
             .exit_status()
             .context("Failed to get SSH command exit status")?;
+        if exit_status == 0 && (input_error.is_some() || input_offset < input.len()) {
+            return Err(input_error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "SSH command closed before accepting all input",
+                )
+            }))
+            .context("Failed to complete SSH command input");
+        }
         drop(mode_guard);
 
         debug!("SSH command completed with exit code: {}", exit_status);
@@ -1311,6 +1399,22 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(stdout, "payload; not shell syntax\n");
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn local_early_exit_preserves_failure_but_rejects_incomplete_success() {
+        let host = Host::new("localhost");
+        let connection = LocalConnection::new(&host).unwrap();
+        let input = vec![b'x'; 2 * 1024 * 1024];
+        let (code, _, stderr) = connection
+            .execute_command_with_input("printf early-failure >&2; exit 17", &input)
+            .unwrap();
+        assert_eq!(code, 17);
+        assert!(stderr.contains("early-failure"));
+        assert!(connection
+            .execute_command_with_input("exit 0", &input)
+            .is_err());
     }
 
     #[test]

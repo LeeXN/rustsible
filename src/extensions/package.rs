@@ -60,22 +60,29 @@ pub fn pack(root: &Path, output: &Path) -> Result<()> {
     if output.exists() {
         bail!("Collection package output already exists");
     }
-    let metadata: Collection = read_json(&root.join(MANIFEST))?;
+    let directory = Arc::new(open_directory(root, false)?);
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}/.", directory.as_raw_fd()));
+    let manifest_bytes = read_limited(
+        open_relative_file(&directory, Path::new(MANIFEST))?,
+        1024 * 1024,
+    )?;
+    let metadata: Collection =
+        serde_json::from_slice(&manifest_bytes).context("Invalid native collection metadata")?;
     metadata.validate()?;
-    super::reject_python(root)?;
+    super::reject_python(&pinned)?;
     for entry in &metadata.extensions {
         let native = Native {
             definition: entry.definition.clone(),
-            root: root.to_owned(),
+            directory: directory.clone(),
             artifacts: entry.artifacts.clone(),
         };
         for arch in native.artifacts.keys() {
             native.open(arch)?;
         }
     }
-    let expected_manifest = rustsible_protocol::sha256(&mut File::open(root.join(MANIFEST))?)?;
+    let expected_manifest = rustsible_protocol::sha256(&mut manifest_bytes.as_slice())?;
     let mut files = Vec::new();
-    list(root, Path::new(""), &mut files, true)?;
+    list(&pinned, Path::new(""), &mut files, true)?;
     files.sort();
     if files.iter().any(|path| python_plugin(path)) {
         bail!("Python collection modules/plugins are unsupported");
@@ -93,10 +100,7 @@ pub fn pack(root: &Path, output: &Path) -> Result<()> {
     let mut hashes = BTreeMap::new();
     let mut total = 0u64;
     for relative in &files {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(root.join(relative))?;
+        let file = open_relative_file(&directory, relative)?;
         let original = file.metadata()?;
         if !original.is_file() {
             bail!("Collection source changed into a non-regular file");
@@ -184,8 +188,17 @@ fn index(path: &Path) -> Result<BTreeMap<String, String>> {
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Invalid collection file index"))
 }
 fn verify_previous(path: &Path, id: &str) -> Result<()> {
-    let receipt: Receipt = read_json_limit(&path.join(RECEIPT), MAX_INDEX)
-        .context("Refusing to replace an unmanaged collection directory")?;
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    rustsible_native::protection::ensure_safe_directory(&directory)?;
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}/.", directory.as_raw_fd()));
+    let receipt: Receipt = serde_json::from_slice(&read_limited(
+        open_relative_file(&directory, Path::new(RECEIPT))?,
+        MAX_INDEX,
+    )?)
+    .context("Refusing to replace an unmanaged collection directory")?;
     if receipt.format != 1 || receipt.collection != id {
         bail!("Existing collection receipt identity mismatch");
     }
@@ -217,17 +230,17 @@ fn verify_previous(path: &Path, id: &str) -> Result<()> {
         }
         Ok(())
     }
-    directories(path, Path::new(""), &allowed)?;
+    directories(&pinned, Path::new(""), &allowed)?;
     let mut actual = Vec::new();
-    list(path, Path::new(""), &mut actual, false)?;
+    list(&pinned, Path::new(""), &mut actual, false)?;
     for relative in actual {
         if relative == Path::new(RECEIPT) {
             continue;
         }
         let name = relative.to_str().unwrap();
         if receipt.files.get(name)
-            != Some(&rustsible_protocol::sha256(&mut File::open(
-                path.join(relative),
+            != Some(&rustsible_protocol::sha256(&mut open_relative_file(
+                &directory, &relative,
             )?)?)
         {
             bail!("Refusing to replace modified/unmanaged collection files");
@@ -235,7 +248,7 @@ fn verify_previous(path: &Path, id: &str) -> Result<()> {
     }
     for (relative, digest) in &receipt.files {
         let relative = rustsible_protocol::extension::relative_path(relative)?;
-        if rustsible_protocol::sha256(&mut File::open(path.join(relative))?)? != *digest {
+        if rustsible_protocol::sha256(&mut open_relative_file(&directory, &relative)?)? != *digest {
             bail!("Existing collection is incomplete or modified");
         }
     }
@@ -328,15 +341,7 @@ pub fn install(package: &Path, root: &Path) -> Result<()> {
         hashes,
     } = unpack(package)?;
     let namespace = root.join("ansible_collections").join(&metadata.namespace);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&namespace)?;
-    let parent = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(&namespace)?;
-    rustsible_native::protection::ensure_safe_directory(&parent)?;
+    let parent = open_directory(&namespace, true)?;
     let stage = tempfile::Builder::new()
         .prefix(".rustsible-collection-")
         .permissions(fs::Permissions::from_mode(0o700))

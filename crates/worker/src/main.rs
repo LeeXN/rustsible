@@ -203,11 +203,9 @@ fn run() -> Result<()> {
                 }
             },
         )?;
-        rustsible_protocol::write_frame(
-            &mut output,
-            &Response::new(execution.result),
-            MAX_RESPONSE_BYTES,
-        )?;
+        let mut result = execution.result;
+        result.no_log |= request.no_log;
+        rustsible_protocol::write_frame(&mut output, &Response::new(result), MAX_RESPONSE_BYTES)?;
         if execution.cancelled {
             return Ok(());
         }

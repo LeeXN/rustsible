@@ -13,7 +13,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 pub const BUILD_ID: &str = env!("RUSTSIBLE_BUILD_ID");
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 // JSON escaping can expand a bounded 16 MiB command response sixfold.
@@ -51,6 +51,7 @@ pub struct Request {
     pub extension: Option<extension::Definition>,
     pub check: bool,
     pub diff: bool,
+    pub no_log: bool,
     pub timeout_ms: u64,
     pub environment: std::collections::BTreeMap<String, String>,
     pub managed: bool,
@@ -108,6 +109,7 @@ impl Request {
             extension: None,
             check,
             diff: false,
+            no_log: false,
             timeout_ms,
             environment: Default::default(),
             managed: true,
@@ -225,10 +227,11 @@ impl Request {
             self.diff,
             self.timeout_ms,
         );
-        call.no_log = self
-            .asynchronous
-            .as_ref()
-            .is_some_and(|specification| specification.no_log);
+        call.no_log = self.no_log
+            || self
+                .asynchronous
+                .as_ref()
+                .is_some_and(|specification| specification.no_log);
         Ok(call)
     }
 }
@@ -339,10 +342,16 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read, limit: usize) -> 
     if length == 0 || length > limit {
         bail!("Protocol frame exceeds its size bound");
     }
-    let mut body = vec![0; length];
+    // Do not reserve the peer's entire advertised size before it has supplied
+    // any bytes. A truncated frame should consume memory only as it arrives.
+    let mut body = Vec::new();
     reader
-        .read_exact(&mut body)
+        .take(length as u64)
+        .read_to_end(&mut body)
         .context("Incomplete protocol frame body")?;
+    if body.len() != length {
+        bail!("Incomplete protocol frame body");
+    }
     serde_json::from_slice(&body).context("Invalid protocol frame")
 }
 pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T, limit: usize) -> Result<()> {
@@ -361,12 +370,22 @@ pub fn encode<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>> {
     Ok(output)
 }
 pub fn decode<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T> {
-    let mut reader = bytes;
-    let value = read_frame(&mut reader, limit)?;
-    if !reader.is_empty() {
+    let prefix: [u8; 4] = bytes
+        .get(..4)
+        .context("Incomplete protocol frame header")?
+        .try_into()?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    if length == 0 || length > limit {
+        bail!("Protocol frame exceeds its size bound");
+    }
+    let body = &bytes[4..];
+    if body.len() < length {
+        bail!("Incomplete protocol frame body");
+    }
+    if body.len() > length {
         bail!("Trailing bytes after protocol response");
     }
-    Ok(value)
+    serde_json::from_slice(body).context("Invalid protocol frame")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,6 +461,54 @@ pub fn digest_hex_length(algorithm: &str) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn argument_validation_handles_continuations_case_and_nested_nuls() {
+        assert_eq!(
+            super::tokenize_args("one \\\n  two \\\n three").unwrap(),
+            ["one", "two", "three"]
+        );
+        assert_eq!(super::tokenize_args("'' \\\n x").unwrap(), ["", "x"]);
+        for (module, input) in [
+            (super::registry::Builtin::File, "path: /tmp/x\nstate: LINK"),
+            (
+                super::registry::Builtin::Lineinfile,
+                "path: /tmp/x\nstate: PRESENT",
+            ),
+            (super::registry::Builtin::Package, "name: ''"),
+            (super::registry::Builtin::Package, "name: [good, '']"),
+            (
+                super::registry::Builtin::User,
+                "name: test\ngroups: [\"bad\\0group\"]",
+            ),
+        ] {
+            let args = serde_yaml::from_str(input).unwrap();
+            assert!(
+                module.validate_parameters(&args).is_err(),
+                "{module:?}: {input}"
+            );
+        }
+    }
+    #[test]
+    fn truncated_large_frame_does_not_request_advertised_size_at_once() {
+        struct Truncated {
+            header: std::io::Cursor<[u8; 4]>,
+            largest_read: usize,
+        }
+        impl std::io::Read for Truncated {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.largest_read = self.largest_read.max(buffer.len());
+                std::io::Read::read(&mut self.header, buffer)
+            }
+        }
+        let mut input = Truncated {
+            header: std::io::Cursor::new((super::MAX_RESPONSE_BYTES as u32).to_be_bytes()),
+            largest_read: 0,
+        };
+        assert!(
+            super::read_frame::<serde_json::Value>(&mut input, super::MAX_RESPONSE_BYTES).is_err()
+        );
+        assert!(input.largest_read < 65536);
+    }
     #[test]
     fn async_requests_validate_identity_capability_directory_and_check_before_execution() {
         let specification = super::AsyncSpec {

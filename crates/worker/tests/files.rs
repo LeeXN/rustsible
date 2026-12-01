@@ -365,6 +365,27 @@ fn files_directories_links_and_line_updates_are_native_and_idempotent() {
     );
 }
 
+#[test]
+fn recursive_directories_apply_read_only_modes_after_children_exist() {
+    let root = tempfile::tempdir().unwrap();
+    for mode in ["0500", "0555"] {
+        let parent = root.path().join(mode);
+        let leaf = parent.join("child/grandchild");
+        let args = json!({"path":leaf,"state":"directory","mode":mode});
+        let (child, input) = start(request("file", args.clone(), false), None, Some(0o002));
+        let result = finish(child, input);
+        assert!(result.changed && !result.failed, "{}", result.msg);
+        let expected = u32::from_str_radix(mode, 8).unwrap();
+        for path in [&parent, &parent.join("child"), &leaf] {
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, expected);
+        }
+        assert!(!run("file", args, false).changed);
+        for path in [&parent, &parent.join("child"), &leaf] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}
+
 #[path = "support/http.rs"]
 mod http_fixture;
 struct HttpFixture {
@@ -511,6 +532,261 @@ fn uri_methods_bodies_status_redirects_and_auth_are_structured_and_private() {
         false,
     );
     assert!(!challenge.failed && challenge.no_log, "{}", challenge.msg);
+}
+
+#[test]
+fn uri_cross_origin_challenge_does_not_replay_the_initial_request_with_credentials() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+    let initial = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    initial.set_nonblocking(true).unwrap();
+    let initial_url = format!("http://{}", initial.local_addr().unwrap());
+    let other_url = format!("http://{}", other.local_addr().unwrap());
+    let stopped = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let server_stop = stopped.clone();
+    let server_observed = observed.clone();
+    let server = std::thread::spawn(move || {
+        while !server_stop.load(Ordering::Relaxed) {
+            match initial.accept() {
+                Ok((mut socket, _)) => {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = [0; 4096];
+                    let count = socket.read(&mut request).unwrap();
+                    server_observed
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&request[..count]).to_lowercase());
+                    write!(socket, "HTTP/1.1 302 Found\r\nLocation: {other_url}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(error) => panic!("HTTP accept: {error}"),
+            }
+        }
+    });
+    let target = std::thread::spawn(move || {
+        let (mut socket, _) = other.accept().unwrap();
+        let mut request = [0; 4096];
+        let count = socket.read(&mut request).unwrap();
+        socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        String::from_utf8_lossy(&request[..count]).to_lowercase()
+    });
+    let result = run(
+        "uri",
+        json!({"url":initial_url,"use_proxy":false,"url_username":"user","url_password":"pass"}),
+        false,
+    );
+    let target_request = target.join().unwrap();
+    stopped.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    let requests = observed.lock().unwrap();
+    assert_eq!(requests.len(), 1, "initial request was replayed");
+    assert!(!requests[0].contains("authorization:"));
+    assert!(!target_request.contains("authorization:"));
+    assert!(result.failed && result.no_log);
+    assert_eq!(result.values["status"].as_u64(), Some(401));
+}
+
+#[test]
+fn uri_https_downgrade_never_sends_credentials_on_the_same_port() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let root =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tls");
+    let certificates = CertificateDer::pem_file_iter(root.join("server.pem"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(root.join("server-key.pem")).unwrap();
+    let tls = Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certificates, key)
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let finished = stop.clone();
+    let server = std::thread::spawn(move || {
+        let mut tls_seen = false;
+        let mut plaintext_seen = false;
+        while !finished.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((socket, _)) if !tls_seen => {
+                    tls_seen = true;
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut stream = rustls::StreamOwned::new(
+                        rustls::ServerConnection::new(tls.clone()).unwrap(),
+                        socket,
+                    );
+                    let mut request = [0; 4096];
+                    let count = stream.read(&mut request).unwrap();
+                    assert!(String::from_utf8_lossy(&request[..count])
+                        .to_lowercase()
+                        .contains("authorization: basic "));
+                    write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://{address}/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    stream.flush().unwrap();
+                }
+                Ok((mut socket, _)) => {
+                    plaintext_seen = true;
+                    let mut request = [0; 4096];
+                    let _ = socket.read(&mut request);
+                    let _ = socket.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(error) => panic!("HTTP accept: {error}"),
+            }
+        }
+        (tls_seen, plaintext_seen)
+    });
+    let result = run(
+        "uri",
+        json!({"url":format!("https://{address}/"),"use_proxy":false,"ca_path":root.join("ca.pem"),"url_username":"user","url_password":"pass","force_basic_auth":true}),
+        false,
+    );
+    stop.store(true, Ordering::Relaxed);
+    let (tls_seen, plaintext_seen) = server.join().unwrap();
+    assert!(tls_seen && !plaintext_seen);
+    assert!(result.failed && result.no_log);
+}
+
+#[test]
+fn uri_binary_error_response_retains_status_and_privacy() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        assert!(socket.read(&mut request).unwrap() > 0);
+        socket.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n\xff\x80").unwrap();
+    });
+    let result = run(
+        "uri",
+        json!({"url":url,"use_proxy":false,"url_username":"user","url_password":"pass"}),
+        false,
+    );
+    server.join().unwrap();
+    assert!(result.failed && result.no_log);
+    assert_eq!(result.values["status"].as_u64(), Some(503));
+    assert!(result.msg.contains("UTF-8"));
+}
+
+#[test]
+fn uri_same_address_scheme_upgrade_does_not_forward_credentials() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let finished = stop.clone();
+    let server = std::thread::spawn(move || {
+        let mut requests = 0;
+        while !finished.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    requests += 1;
+                    let mut request = [0; 4096];
+                    let _ = socket.read(&mut request);
+                    if requests == 1 {
+                        write!(socket, "HTTP/1.1 302 Found\r\nLocation: https://{address}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(error) => panic!("HTTP accept: {error}"),
+            }
+        }
+        requests
+    });
+    let result = run(
+        "uri",
+        json!({"url":format!("http://{address}/"),"use_proxy":false,"url_username":"user","url_password":"pass","force_basic_auth":true}),
+        false,
+    );
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(server.join().unwrap(), 1);
+    assert!(result.failed && result.no_log);
+}
+
+#[test]
+fn uri_truncated_response_preserves_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        assert!(socket.read(&mut request).unwrap() > 0);
+        socket
+            .write_all(
+                b"HTTP/1.1 503 Unavailable\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx",
+            )
+            .unwrap();
+    });
+    let result = run(
+        "uri",
+        json!({"url":url,"use_proxy":false,"url_username":"user"}),
+        false,
+    );
+    server.join().unwrap();
+    assert!(result.failed && result.no_log);
+    assert_eq!(result.values["status"].as_u64(), Some(503));
+    assert!(result.msg.contains("response body"));
+}
+
+#[test]
+fn uri_explicit_ca_replaces_native_roots() {
+    let tls = HttpFixture::start(true);
+    let root =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tls");
+    let native_root = root.join("ca.pem").to_string_lossy().into_owned();
+    let env = [("SSL_CERT_FILE", native_root)];
+    let url = format!("{}/hello", tls.url);
+    let (child, input) = start_env(
+        request("uri", json!({"url":url,"use_proxy":false}), false),
+        None,
+        None,
+        &env,
+    );
+    assert!(
+        !finish(child, input).failed,
+        "fixture CA must be trusted as native root"
+    );
+    let (child, input) = start_env(
+        request(
+            "uri",
+            json!({"url":url,"use_proxy":false,"ca_path":root.join("server.pem")}),
+            false,
+        ),
+        None,
+        None,
+        &env,
+    );
+    assert!(
+        finish(child, input).failed,
+        "explicit CA must not retain native roots"
+    );
 }
 
 #[test]

@@ -22,6 +22,14 @@ pub(crate) enum Source {
     File(File),
     Bytes(Cursor<Vec<u8>>),
 }
+impl Drop for Source {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Self::Bytes(bytes) = self {
+            bytes.get_mut().zeroize();
+        }
+    }
+}
 impl Read for Source {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         match self {
@@ -70,6 +78,7 @@ pub(crate) struct Runtime {
     directory: Option<PathBuf>,
     pub(crate) vault: Arc<crate::vault::Vault>,
     pub(crate) extensions: Arc<crate::extensions::Registry>,
+    extra_vars: Arc<HashMap<String, Value>>,
     credentials: crate::ssh::credentials::Credentials,
     diff: bool,
     leases: Mutex<HashMap<String, Arc<Mutex<Option<Client>>>>>,
@@ -80,6 +89,7 @@ impl Default for Runtime {
             directory: None,
             vault: crate::vault::Vault::current(),
             extensions: crate::extensions::Registry::current(),
+            extra_vars: Arc::default(),
             credentials: Default::default(),
             diff: false,
             leases: Default::default(),
@@ -99,6 +109,13 @@ impl Runtime {
     pub fn with_extensions(mut self, registry: Arc<crate::extensions::Registry>) -> Self {
         self.extensions = registry;
         self
+    }
+    pub(crate) fn with_extra_vars(mut self, extra_vars: Arc<HashMap<String, Value>>) -> Self {
+        self.extra_vars = extra_vars;
+        self
+    }
+    pub(crate) fn extra_vars(&self) -> &HashMap<String, Value> {
+        &self.extra_vars
     }
     pub fn with_vault(mut self, vault: Arc<crate::vault::Vault>) -> Self {
         self.vault = vault;

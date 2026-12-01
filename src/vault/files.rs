@@ -45,7 +45,42 @@ impl Input {
             std::io::stdout().lock().write_all(bytes)?;
             return Ok(());
         }
+        if output == input {
+            if let Some(original) = &self.original {
+                return original.write(bytes);
+            }
+        }
         let target = Target::open(output)?;
         target.write(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn inplace_write_keeps_the_original_parent_after_an_ancestor_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let path = parent.join("secret");
+        std::fs::write(&path, b"original").unwrap();
+        let input = Input::read(&path).unwrap();
+        let moved = root.path().join("moved");
+        std::fs::rename(&parent, &moved).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+
+        input.write(&path, None, b"rewritten").unwrap();
+        assert_eq!(std::fs::read(moved.join("secret")).unwrap(), b"rewritten");
+        assert_eq!(std::fs::read(path).unwrap(), b"replacement");
     }
 }

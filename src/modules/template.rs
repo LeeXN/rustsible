@@ -5,7 +5,11 @@ use std::{collections::HashMap, path::Path};
 
 /// Render on the controller; the target only receives bytes and installation
 /// metadata, so it never evaluates controller variables or templates.
-pub(crate) fn render(template_args: &Value, data: &HashMap<String, Value>) -> Result<String> {
+pub(crate) fn render(
+    template_args: &Value,
+    data: &HashMap<String, Value>,
+    extra: &HashMap<String, Value>,
+) -> Result<String> {
     let template_string: String;
 
     // 检查是否提供了内联内容
@@ -61,11 +65,40 @@ pub(crate) fn render(template_args: &Value, data: &HashMap<String, Value>) -> Re
             definitions.insert(name.to_string(), value.clone());
         }
     }
-    let vars = templar::resolve_definitions(&definitions, data)?;
+    let mut outer = data.clone();
+    for name in definitions.keys() {
+        if !extra.contains_key(name) {
+            outer.remove(name);
+        }
+    }
+    let vars = templar::resolve_definitions(&definitions, &outer)?;
     let context = templar::create_context(&vars)?;
     let source_name = template_args
         .get("src")
         .and_then(Value::as_str)
         .unwrap_or("<inline template>");
     context.render_named(&templar::environment(), source_name, &template_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_definitions_override_outer_values_and_resolve_each_other() {
+        let args: Value = serde_yaml::from_str(
+            "content: '{{ name }}|{{ greeting }}'\nvars:\n  name: inner\n  greeting: '{{ name }} {{ suffix }}'\n",
+        ).unwrap();
+        let data = HashMap::from([
+            ("name".into(), Value::String("outer".into())),
+            ("suffix".into(), Value::String("value".into())),
+        ]);
+        assert_eq!(
+            render(&args, &data, &HashMap::new()).unwrap(),
+            "inner|inner value"
+        );
+        let extra = HashMap::from([("name".into(), Value::String("outer".into()))]);
+        assert_eq!(render(&args, &data, &extra).unwrap(), "outer|outer value");
+        assert_eq!(data["name"].as_str(), Some("outer"));
+    }
 }

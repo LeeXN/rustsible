@@ -28,6 +28,14 @@ bash tests/managers/run.sh CONTROLLER WORKERS dnf
 bash tests/managers/upstart.sh CONTROLLER WORKERS HTTP_FIXTURE
 ```
 
+The optional Firecracker/SSH regression accepts an inventory containing disposable `node1` and `node2` hosts, with SSH credentials and known-host keys configured, and a matching worker bundle. It creates and removes test data under `/tmp`; use targets where Python is unavailable to verify the Python-free execution path:
+
+```bash
+RUSTSIBLE_VM_INVENTORY=/path/to/inventory \
+RUSTSIBLE_VM_WORKER_DIR=/path/to/workers \
+  cargo test --locked --test firecracker_regression
+```
+
 <a id="reference"></a>
 
 ## Reference and evidence

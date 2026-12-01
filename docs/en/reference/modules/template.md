@@ -28,7 +28,7 @@ Controller rendering, target installation. check: prediction; diff: true; async:
 
 ## Validation and idempotence
 
-Exactly one of src/content, dest required. Role templates and source-relative paths are supported. force defaults true. vars adds template-local definitions. Unsupported Jinja filters fail; output is not re-rendered.
+Exactly one of src/content, dest required. Role templates and source-relative paths are supported. force defaults true. vars adds template-local definitions which override ordinary outer variables; extra variables retain their higher precedence. Unsupported Jinja filters fail; output is not re-rendered.
 
 <a id="returns"></a>
 

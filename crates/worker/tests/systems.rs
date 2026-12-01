@@ -53,6 +53,69 @@ fn script(path: &Path, text: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+fn latest_installs_missing_packages_and_upgrades_existing_packages(manager: &str) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    script(
+        &root.join("rpm"),
+        r#"#!/bin/sh
+for arg in "$@"; do name=$arg; done
+case "$name" in
+  existing) if [ -f "$UPGRADED" ]; then printf 2.0-1; else printf 1.0-1; fi;;
+  fresh) [ -f "$INSTALLED" ] || exit 1; printf 2.0-1;;
+  *) exit 1;;
+esac
+"#,
+    );
+    script(
+        &root.join(manager),
+        r#"#!/bin/sh
+if [ "$1" = -q ]; then
+  for arg in "$@"; do name=$arg; done
+  if [ "$name" = existing ] && [ ! -f "$UPGRADED" ]; then exit 100; fi
+  exit 0
+fi
+[ "$1" = -y ] || exit 2
+operation=$2
+shift 3
+printf '%s:%s\n' "$operation" "$*" >> "$LOG"
+case "$operation:$*" in
+  install:fresh) : > "$INSTALLED";;
+  upgrade:existing) : > "$UPGRADED";;
+  *) exit 3;;
+esac
+"#,
+    );
+    let log = root.join("transactions");
+    let installed = root.join("installed");
+    let upgraded = root.join("upgraded");
+    let mut worker = Worker::new(&[
+        ("PATH", root.to_string_lossy().into_owned()),
+        ("LOG", log.to_string_lossy().into_owned()),
+        ("INSTALLED", installed.to_string_lossy().into_owned()),
+        ("UPGRADED", upgraded.to_string_lossy().into_owned()),
+    ]);
+    let args = json!({"name":["fresh","existing"],"state":"latest"});
+    let predicted = worker.run("package", args.clone(), true);
+    assert!(predicted.changed && !predicted.failed, "{}", predicted.msg);
+    assert!(!log.exists());
+    let actual = worker.run("package", args.clone(), false);
+    assert!(actual.changed && !actual.failed, "{}", actual.msg);
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "install:fresh\nupgrade:existing\n"
+    );
+    let repeated = worker.run("package", args, false);
+    assert!(!repeated.changed && !repeated.failed, "{}", repeated.msg);
+}
+
+#[test]
+fn dnf_and_yum_latest_install_missing_and_upgrade_existing_packages() {
+    for manager in ["dnf", "yum"] {
+        latest_installs_missing_packages_and_upgrades_existing_packages(manager);
+    }
+}
+
 #[test]
 fn group_lifecycle_validates_before_mutation_predicts_and_preserves_idempotency() {
     let directory = tempfile::tempdir().unwrap();
