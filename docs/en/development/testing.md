@@ -12,7 +12,7 @@ Unit tests cover parsing, validation, state and protocol. Local integrations ins
 
 ## Run local checks
 
-Build the workspace before integration/coverage so standalone workers and SDK peers exist. Tests create private temporary resources; ordinary Cargo tests do not require Python. Use the [contribution checks](contributing.md#checks). Documentation tests run curated local examples twice and compare check snapshots.
+Build the workspace before integration/coverage so standalone workers and SDK peers exist. Run the tests with `umask 022` or a more restrictive mask: test fixtures inherit the process mask, and group-writable staging directories without the sticky bit are deliberately rejected. Ordinary Cargo tests do not require Python. Use the [contribution checks](contributing.md#checks). Documentation tests run curated local examples twice and compare check snapshots.
 
 <a id="ssh"></a>
 
